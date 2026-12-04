@@ -1,0 +1,352 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import PhoneModel from "./components/PhoneModel";
+import { SensorStreamer, type Quat, type SensorSource, type SensorStats } from "./lib/sensors";
+import { VideoStreamer, emptyVideoStats, type VideoStats } from "./lib/video";
+
+const RESOLUTIONS = [
+  { label: "640 × 480", w: 640, h: 480 },
+  { label: "1280 × 720", w: 1280, h: 720 },
+  { label: "1920 × 1080", w: 1920, h: 1080 },
+];
+
+function defaultServer() {
+  if (typeof location !== "undefined" && location.host && location.protocol === "https:") return location.host;
+  return "192.168.1.100:8443";
+}
+
+function aimFromQuat([x, y, z, w]: Quat) {
+  // direction the back of the phone points at, in earth frame (E, N, U)
+  const dx = -2 * (x * z + y * w);
+  const dy = -2 * (y * z - x * w);
+  const dz = -(1 - 2 * (x * x + y * y));
+  let heading = (Math.atan2(dx, dy) * 180) / Math.PI;
+  if (heading < 0) heading += 360;
+  const elev = (Math.asin(Math.max(-1, Math.min(1, dz))) * 180) / Math.PI;
+  return { heading, elev };
+}
+
+const stateColor: Record<string, string> = {
+  open: "bg-emerald-400",
+  connecting: "bg-amber-400 animate-pulse",
+  closed: "bg-rose-500",
+  error: "bg-rose-500",
+  idle: "bg-zinc-600",
+};
+
+function Dot({ state }: { state: string }) {
+  return <span className={`inline-block h-2 w-2 rounded-full ${stateColor[state] ?? "bg-zinc-600"}`} />;
+}
+
+function Stat({ label, value, unit, warn }: { label: string; value: string | number; unit?: string; warn?: boolean }) {
+  return (
+    <div className="rounded-xl bg-zinc-900 p-2.5 ring-1 ring-zinc-800">
+      <div className="text-[10px] uppercase tracking-wider text-zinc-500">{label}</div>
+      <div className={`mt-0.5 font-mono text-lg leading-none ${warn ? "text-amber-300" : "text-zinc-100"}`}>
+        {value}
+        {unit && <span className="ml-0.5 text-[10px] text-zinc-500">{unit}</span>}
+      </div>
+    </div>
+  );
+}
+
+function Field({ label, children, hint }: { label: string; children: React.ReactNode; hint?: string }) {
+  return (
+    <label className="block">
+      <span className="mb-1 block text-xs font-medium text-zinc-400">{label}</span>
+      {children}
+      {hint && <span className="mt-1 block text-[11px] text-zinc-600">{hint}</span>}
+    </label>
+  );
+}
+
+const inputCls =
+  "w-full rounded-lg bg-zinc-900 px-3 py-2.5 text-sm text-zinc-100 ring-1 ring-zinc-800 outline-none focus:ring-emerald-500";
+
+export default function App() {
+  const sensors = useRef(new SensorStreamer());
+  const video = useRef(new VideoStreamer());
+  const videoEl = useRef<HTMLVideoElement>(null);
+  const wakeLock = useRef<any>(null);
+
+  const [running, setRunning] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // settings
+  const [server, setServer] = useState(defaultServer);
+  const [source, setSource] = useState<SensorSource>("abs");
+  const [hz, setHz] = useState(60);
+  const [motion, setMotion] = useState(true);
+  const [sendVideo, setSendVideo] = useState(true);
+  const [facing, setFacing] = useState<"environment" | "user">("environment");
+  const [resIdx, setResIdx] = useState(0);
+  const [fps, setFps] = useState(30);
+  const [quality, setQuality] = useState(0.6);
+  const [showPreview, setShowPreview] = useState(true);
+
+  // live readouts (polled, so we do not re-render at sensor rate)
+  const [sStats, setSStats] = useState<SensorStats>(sensors.current.stats);
+  const [vStats, setVStats] = useState<VideoStats>(emptyVideoStats);
+  const [aim, setAim] = useState({ heading: 0, elev: 0 });
+  const [firing, setFiring] = useState(false);
+
+  const secure = typeof window !== "undefined" && window.isSecureContext;
+  const getQuat = useCallback(() => sensors.current.latestQ, []);
+
+  useEffect(() => {
+    if (!running) return;
+    const id = window.setInterval(() => {
+      setSStats({ ...sensors.current.stats });
+      setVStats({ ...video.current.stats });
+      setAim(aimFromQuat(sensors.current.latestQ));
+    }, 250);
+    return () => clearInterval(id);
+  }, [running]);
+
+  const base = useMemo(() => `wss://${server.trim().replace(/^(wss?|https?):\/\//, "").replace(/\/$/, "")}`, [server]);
+
+  const start = async () => {
+    setError(null);
+    setBusy(true);
+    try {
+      // sensors first: iOS needs the permission prompt inside the tap handler
+      await sensors.current.start(`${base}/ws/sensors`, { source, hz, motion });
+      if (sendVideo) {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error("Camera needs HTTPS. Open the page from the Python server (https://<pc-ip>:8443).");
+        }
+        const r = RESOLUTIONS[resIdx];
+        await video.current.start(
+          `${base}/ws/video`,
+          { facing, width: r.w, height: r.h, fps, quality },
+          videoEl.current!
+        );
+      }
+      try {
+        wakeLock.current = await (navigator as any).wakeLock?.request("screen");
+      } catch { /* optional */ }
+      setRunning(true);
+    } catch (e: any) {
+      setError(e?.message ?? String(e));
+      sensors.current.stop();
+      video.current.stop();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const stop = () => {
+    sensors.current.stop();
+    video.current.stop();
+    wakeLock.current?.release?.();
+    wakeLock.current = null;
+    setRunning(false);
+    setVStats(emptyVideoStats);
+  };
+
+  useEffect(() => () => {
+    sensors.current.stop();
+    video.current.stop();
+  }, []);
+
+  useEffect(() => {
+    if (running) video.current.setQuality(quality);
+  }, [quality, running]);
+
+  const fire = (down: boolean) => {
+    setFiring(down);
+    sensors.current.button("fire", down);
+    if (down) navigator.vibrate?.(12);
+  };
+
+  const overall =
+    sStats.state === "open" && (!sendVideo || vStats.state === "open")
+      ? "open"
+      : sStats.state === "idle"
+        ? "idle"
+        : sStats.state === "connecting"
+          ? "connecting"
+          : "error";
+
+  return (
+    <div className="mx-auto flex min-h-dvh max-w-md flex-col bg-zinc-950 px-4 pb-6 pt-4 text-zinc-100">
+      <header className="mb-4 flex items-center justify-between">
+        <div>
+          <h1 className="text-lg font-bold tracking-tight">
+            Aim<span className="text-emerald-400">Link</span>
+          </h1>
+          <p className="text-[11px] text-zinc-500">Phone → PC orientation + camera streamer</p>
+        </div>
+        <div className="flex items-center gap-2 rounded-full bg-zinc-900 px-3 py-1.5 text-xs ring-1 ring-zinc-800">
+          <Dot state={overall} />
+          {overall === "open" ? "Streaming" : overall === "idle" ? "Idle" : overall === "connecting" ? "Connecting…" : "No link"}
+        </div>
+      </header>
+
+      {!secure && (
+        <div className="mb-3 rounded-xl bg-amber-500/10 p-3 text-xs text-amber-200 ring-1 ring-amber-500/30">
+          This page is not in a secure context, so sensors and camera are blocked. Open it from the Python server:{" "}
+          <span className="font-mono">https://&lt;pc-ip&gt;:8443</span> and accept the certificate warning.
+        </div>
+      )}
+
+      {error && (
+        <div className="mb-3 rounded-xl bg-rose-500/10 p-3 text-xs text-rose-200 ring-1 ring-rose-500/30">{error}</div>
+      )}
+
+      {/* camera preview (always mounted so the stream can attach) */}
+      <div className={`${running && sendVideo && showPreview ? "block" : "hidden"} relative mb-3 overflow-hidden rounded-2xl bg-black ring-1 ring-zinc-800`}>
+        <video ref={videoEl} className="aspect-[4/3] w-full object-cover" playsInline muted />
+        <div className="absolute left-2 top-2 rounded-md bg-black/60 px-2 py-0.5 font-mono text-[10px] text-zinc-300">
+          {vStats.width}×{vStats.height}
+        </div>
+      </div>
+
+      {!running && (
+        <section className="space-y-3">
+          <Field label="PC server (host:port)" hint="Shown in the Python console. The phone must be on the same Wi-Fi.">
+            <input className={inputCls} value={server} onChange={(e) => setServer(e.target.value)} inputMode="url" autoCapitalize="none" spellCheck={false} />
+          </Field>
+
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Orientation source">
+              <select className={inputCls} value={source} onChange={(e) => setSource(e.target.value as SensorSource)}>
+                <option value="abs">Absolute (gyro+mag)</option>
+                <option value="rel">Relative (gyro only)</option>
+                <option value="dev">DeviceOrientation</option>
+              </select>
+            </Field>
+            <Field label="Sensor rate">
+              <select className={inputCls} value={hz} onChange={(e) => setHz(+e.target.value)}>
+                <option value={30}>30 Hz</option>
+                <option value={60}>60 Hz</option>
+                <option value={100}>100 Hz</option>
+                <option value={200}>200 Hz</option>
+              </select>
+            </Field>
+          </div>
+
+          <label className="flex items-center justify-between rounded-lg bg-zinc-900 px-3 py-2.5 ring-1 ring-zinc-800">
+            <span className="text-sm">Send gyro / accel data too</span>
+            <input type="checkbox" checked={motion} onChange={(e) => setMotion(e.target.checked)} className="h-4 w-4 accent-emerald-500" />
+          </label>
+
+          <label className="flex items-center justify-between rounded-lg bg-zinc-900 px-3 py-2.5 ring-1 ring-zinc-800">
+            <span className="text-sm">Send camera video</span>
+            <input type="checkbox" checked={sendVideo} onChange={(e) => setSendVideo(e.target.checked)} className="h-4 w-4 accent-emerald-500" />
+          </label>
+
+          {sendVideo && (
+            <div className="space-y-3 rounded-xl bg-zinc-900/50 p-3 ring-1 ring-zinc-800">
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Camera">
+                  <select className={inputCls} value={facing} onChange={(e) => setFacing(e.target.value as any)}>
+                    <option value="environment">Back</option>
+                    <option value="user">Front</option>
+                  </select>
+                </Field>
+                <Field label="Resolution">
+                  <select className={inputCls} value={resIdx} onChange={(e) => setResIdx(+e.target.value)}>
+                    {RESOLUTIONS.map((r, i) => (
+                      <option key={r.label} value={i}>{r.label}</option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label="Max FPS">
+                  <select className={inputCls} value={fps} onChange={(e) => setFps(+e.target.value)}>
+                    <option value={15}>15</option>
+                    <option value={30}>30</option>
+                    <option value={60}>60</option>
+                  </select>
+                </Field>
+                <Field label={`JPEG quality ${Math.round(quality * 100)}%`}>
+                  <input type="range" min={0.2} max={0.95} step={0.05} value={quality} onChange={(e) => setQuality(+e.target.value)} className="mt-2 w-full accent-emerald-500" />
+                </Field>
+              </div>
+            </div>
+          )}
+
+          <button
+            onClick={start}
+            disabled={busy}
+            className="mt-2 w-full rounded-2xl bg-emerald-500 py-4 text-base font-bold text-emerald-950 shadow-lg shadow-emerald-500/20 transition active:scale-[0.98] disabled:opacity-60"
+          >
+            {busy ? "Starting…" : "Connect & start streaming"}
+          </button>
+
+          <p className="text-center text-[11px] leading-relaxed text-zinc-600">
+            Sensor data and video use two separate connections, and every sample carries the phone's own capture timestamp,
+            so video lag never delays your aim.
+          </p>
+        </section>
+      )}
+
+      {running && (
+        <section className="flex flex-1 flex-col gap-3">
+          <div className="rounded-2xl bg-zinc-900 p-3 ring-1 ring-zinc-800">
+            <PhoneModel getQuat={getQuat} />
+            <div className="mt-1 grid grid-cols-2 gap-2 text-center">
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-zinc-500">Aim heading (from N)</div>
+                <div className="font-mono text-xl text-emerald-300">{aim.heading.toFixed(1)}°</div>
+              </div>
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-zinc-500">Aim elevation</div>
+                <div className="font-mono text-xl text-sky-300">{aim.elev.toFixed(1)}°</div>
+              </div>
+            </div>
+            <div className="mt-2 truncate text-center text-[10px] text-zinc-500">
+              <Dot state={sStats.state} /> {sStats.active}
+              {sStats.error && <span className="ml-1 text-amber-300">· {sStats.error}</span>}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            <Stat label="Sensor" value={sStats.hz} unit="Hz" warn={sStats.hz < hz * 0.5} />
+            <Stat label="Ping" value={sStats.rttMs == null ? "–" : sStats.rttMs.toFixed(0)} unit="ms" warn={(sStats.rttMs ?? 0) > 40} />
+            <Stat label="Video" value={vStats.fps} unit="fps" />
+            <Stat label="Bitrate" value={(vStats.kbps / 1000).toFixed(1)} unit="Mb/s" />
+            <Stat label="Encode" value={vStats.encodeMs.toFixed(0)} unit="ms" warn={vStats.encodeMs > 30} />
+            <Stat label="Dropped" value={vStats.dropped} unit="/s" warn={vStats.dropped > 5} />
+          </div>
+
+          <div className="mt-auto grid grid-cols-2 gap-3 pt-2">
+            <button
+              onClick={() => {
+                sensors.current.button("calibrate", true);
+                navigator.vibrate?.([20, 40, 20]);
+              }}
+              className="rounded-2xl bg-zinc-800 py-4 text-sm font-semibold ring-1 ring-zinc-700 active:bg-zinc-700"
+            >
+              ◎ Calibrate (aim at centre)
+            </button>
+            <button
+              onClick={() => setShowPreview((p) => !p)}
+              disabled={!sendVideo}
+              className="rounded-2xl bg-zinc-800 py-4 text-sm font-semibold ring-1 ring-zinc-700 active:bg-zinc-700 disabled:opacity-40"
+            >
+              {showPreview ? "Hide preview" : "Show preview"}
+            </button>
+            <button
+              onPointerDown={(e) => {
+                (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+                fire(true);
+              }}
+              onPointerUp={() => fire(false)}
+              onPointerCancel={() => fire(false)}
+              onContextMenu={(e) => e.preventDefault()}
+              className={`col-span-2 touch-none select-none rounded-3xl py-10 text-2xl font-black tracking-widest transition ${
+                firing ? "scale-[0.98] bg-rose-400 text-rose-950" : "bg-rose-600 text-white shadow-lg shadow-rose-600/30"
+              }`}
+            >
+              FIRE
+            </button>
+            <button onClick={stop} className="col-span-2 rounded-2xl py-3 text-sm text-zinc-400 ring-1 ring-zinc-800 active:bg-zinc-900">
+              Stop &amp; disconnect
+            </button>
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}
