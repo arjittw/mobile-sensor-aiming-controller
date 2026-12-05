@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 
 from certs import ensure_cert, lan_ips
+from config_store import ConfigStore
 from net import start_server_thread
 from profiles import CameraProfiles
 from pipeline import AimEngine, MouseDriver, ScreenConfig, SharedState, VisionTracker
@@ -32,13 +33,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--dist", type=Path, default=HERE.parent / "dist", help="folder with the built phone web app")
     p.add_argument("--mouse", action="store_true", help="start with mouse control enabled")
     p.add_argument("--no-gui", action="store_true", help="headless (no OpenCV windows)")
-    p.add_argument("--screen-w-m", type=float, default=0.70, help="physical screen width in metres")
-    p.add_argument("--screen-h-m", type=float, default=0.40, help="physical screen height in metres")
-    p.add_argument("--screen-px", default="", help="screen resolution WxH (default: auto-detect)")
+    p.add_argument("--screen", default=None, help="screen config id (file in configs/screens/); default: last used")
+    p.add_argument("--marker", default=None, help="marker config id (file in configs/markers/); default: last used")
+    p.add_argument("--screen-w-m", type=float, default=None, help="override the screen config: width in metres")
+    p.add_argument("--screen-h-m", type=float, default=None, help="override the screen config: height in metres")
+    p.add_argument("--screen-px", default="", help="override the screen config: resolution WxH")
     p.add_argument(
         "--phone-pos",
-        default="0,-2.0,-0.2",
-        help="fallback phone position x,y,z in metres relative to the screen centre "
+        default=None,
+        help="override the screen config: fallback phone position x,y,z in metres relative to the screen centre "
         "(x right, y away from screen is NEGATIVE, z up) - used until vision provides one",
     )
     p.add_argument("--smoothing", type=float, default=0.35, help="aim EMA factor 0-1 (1 = off)")
@@ -82,6 +85,7 @@ def draw_aim_pad(engine: AimEngine, mouse: MouseDriver, size=(640, 360)) -> np.n
     else:
         put_text(pad, "no aim (pointing away from screen / no data)", (10, h - 12), color=(100, 100, 255))
     p = st.phone_position
+    put_text(pad, f"screen: {engine.screen.name or '-'}", (10, h - 32), 0.45, (180, 180, 180))
     put_text(
         pad,
         f"phone pos {p[0]:+.2f} {p[1]:+.2f} {p[2]:+.2f} m ({'fallback' if st.position_is_default else 'vision'})",
@@ -100,11 +104,21 @@ def draw_aim_pad(engine: AimEngine, mouse: MouseDriver, size=(640, 360)) -> np.n
 
 def main() -> None:
     args = parse_args()
+    # built-in fallback, replaced right below by the selected configs/screens/*.json
     px_w, px_h = detect_screen_px(args.screen_px)
-    screen = ScreenConfig(args.screen_w_m, args.screen_h_m, px_w, px_h)
-    pos = tuple(float(v) for v in args.phone_pos.split(","))
+    screen = ScreenConfig(0.70, 0.40, px_w, px_h)
+    pos = (0.0, -2.0, -0.2)
 
     state = SharedState()
+    state.configs = ConfigStore(HERE / "configs")
+    state.detect_px = lambda: detect_screen_px(args.screen_px)
+    state.overrides = {
+        "width_m": args.screen_w_m,
+        "height_m": args.screen_h_m,
+        "default_position": tuple(float(v) for v in args.phone_pos.split(",")) if args.phone_pos else None,
+    }
+    if args.screen_px:
+        state.overrides["px_w"], state.overrides["px_h"] = detect_screen_px(args.screen_px)
     engine = AimEngine(screen, default_position=pos, smoothing=args.smoothing)
     mouse = MouseDriver(px_w, px_h, enabled=args.mouse)
     mouse.start()
@@ -113,6 +127,10 @@ def main() -> None:
     state.profiles = CameraProfiles(HERE / "calibration")
     engine.on_calibrated = state.save_yaw
     vision = VisionTracker()
+    try:
+        state.apply_setup(args.screen, args.marker, persist=bool(args.screen or args.marker))
+    except ValueError as e:
+        print(f"[setup] WARNING: {e}\n[setup] using built-in defaults (0.70 x 0.40 m screen)")
 
     ips = lan_ips()
     ssl_ctx = ensure_cert(HERE / "certs", ips)
@@ -123,7 +141,9 @@ def main() -> None:
     for ip in ips or ["<pc-ip>"]:
         print(f"     https://{ip}:{args.port}")
     print(" Accept the certificate warning once (Advanced -> Proceed).")
-    print(f" Screen: {px_w}x{px_h}px = {screen.width_m} x {screen.height_m} m")
+    sc = engine.screen
+    print(f" Screen: {sc.name or 'default'} {sc.px_w}x{sc.px_h}px = {sc.width_m} x {sc.height_m} m")
+    print(f" Marker: {state.marker_spec.name if state.marker_spec else 'none'}   (pick another in the phone app)")
     print("=" * 62 + "\n")
 
     if args.no_gui:
@@ -147,7 +167,12 @@ def main() -> None:
     last_frame_ts = 0.0
 
     seen_profile = -1
+    seen_config = -1
     while True:
+        if seen_config != state.config_version:  # phone picked another screen / marker
+            seen_config = state.config_version
+            if state.marker_spec is not None and state.marker_pos_h is not None:
+                vision.configure(state.marker_spec, state.marker_pos_h)
         if seen_profile != state.profile_version:  # camera changed / profile saved -> hand intrinsics to the tracker
             seen_profile = state.profile_version
             cm = (state.profile or {}).get("camera_matrix")

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import PhoneModel from "./components/PhoneModel";
+import SetupPicker from "./components/SetupPicker";
 import { SensorStreamer, type Quat, type SensorSource, type SensorStats } from "./lib/sensors";
 import { VideoStreamer, emptyVideoStats, listCameras, type CameraInfo, type VideoStats } from "./lib/video";
 
@@ -228,6 +229,8 @@ export default function App() {
           <Field label="PC server (host:port)" hint="Shown in the Python console. The phone must be on the same Wi-Fi.">
             <input className={inputCls} value={server} onChange={(e) => setServer(e.target.value)} inputMode="url" autoCapitalize="none" spellCheck={false} />
           </Field>
+
+          <SetupPicker server={server} />
 
           <div className="grid grid-cols-2 gap-3">
             <Field label="Orientation source">

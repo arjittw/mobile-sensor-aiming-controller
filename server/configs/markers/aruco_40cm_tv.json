@@ -1,0 +1,12 @@
+{
+  "name": "ArUco 40 cm (TV, far)",
+  "type": "aruco",
+  "dictionary": "DICT_4X4_50",
+  "marker_id": 1,
+  "marker_size_m": 0.4,
+  "distance_from_screen_m": 3.0,
+  "offset_right_m": 0.0,
+  "height_above_floor_m": 0.0,
+  "rotation_deg": 0.0,
+  "notes": "EXAMPLE VALUES. Bigger marker for the longer TV distance (4 A4 sheets taped together)."
+}

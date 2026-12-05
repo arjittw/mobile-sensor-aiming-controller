@@ -1,0 +1,10 @@
+{
+  "name": "Living-room TV 55\" 4K",
+  "width_m": 1.217,
+  "height_m": 0.685,
+  "resolution_px": [3840, 2160],
+  "origin_px": [0, 0],
+  "center_height_m": 0.95,
+  "default_phone_pos_m": [0.0, -3.0, -0.2],
+  "notes": "EXAMPLE VALUES - measure your own. If the TV is a 2nd display, set origin_px to its top-left corner in the desktop, e.g. [2560, 0]."
+}

@@ -1,0 +1,10 @@
+{
+  "name": "Desk monitor 27\" 1440p",
+  "width_m": 0.598,
+  "height_m": 0.336,
+  "resolution_px": [2560, 1440],
+  "origin_px": [0, 0],
+  "center_height_m": 1.1,
+  "default_phone_pos_m": [0.0, -2.0, -0.2],
+  "notes": "EXAMPLE VALUES - measure your own. width/height = the lit area only (no bezel), centre height = floor to the middle of the picture."
+}

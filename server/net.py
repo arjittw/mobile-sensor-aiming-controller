@@ -3,6 +3,8 @@
   GET  /              the phone web app (the Vite build in ../dist)
   WS   /ws/sensors    small JSON messages: orientation, motion, buttons, ping   (low latency path)
   WS   /ws/video      binary: [u32 header_len][header json][jpeg]               (heavy path)
+  GET  /api/configs         screen + marker configs from server/configs/ and the active selection
+  POST /api/configs/active  {"screen": id, "marker": id}  -> activate (and remember) a setup
 
 Sensors and video are DIFFERENT TCP connections handled by independent coroutines, so a slow
 video frame can't sit in front of an orientation sample. The video handler only does a memcpy
@@ -100,6 +102,22 @@ def build_app(state: SharedState, dist_dir: Path) -> web.Application:
             print("[net] video disconnected")
         return ws
 
+    async def api_configs(_: web.Request) -> web.Response:
+        """List the screen + marker config files (re-read from disk every time) and the active selection."""
+        if state.configs is None:
+            return web.json_response({"error": "config store not available"}, status=503)
+        data = state.configs.describe()
+        data["active"] = {**data["active"], **{k: v for k, v in state.active_ids().items() if v}}
+        return web.json_response(data)
+
+    async def api_set_active(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            state.apply_setup(body.get("screen"), body.get("marker"))
+        except ValueError as e:  # bad JSON body, missing/invalid config file
+            return web.json_response({"error": str(e)}, status=400)
+        return web.json_response({"active": state.active_ids()})
+
     @web.middleware
     async def no_cache(request: web.Request, handler):
         resp = await handler(request)
@@ -118,6 +136,8 @@ def build_app(state: SharedState, dist_dir: Path) -> web.Application:
     app.middlewares.append(no_cache)
     app.router.add_get("/ws/sensors", ws_sensors)
     app.router.add_get("/ws/video", ws_video)
+    app.router.add_get("/api/configs", api_configs)
+    app.router.add_post("/api/configs/active", api_set_active)
     app.router.add_get("/", index)
     if dist_dir.exists():
         app.router.add_static("/", dist_dir, show_index=False)

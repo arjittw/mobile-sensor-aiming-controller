@@ -57,6 +57,14 @@ certificate for your LAN IP on first run (`server/certs/`, re-created automatica
 
 Windows: allow Python through the firewall for private networks the first time it asks (port 8443).
 
+### Screen + marker configs
+Your physical setup (monitor / TV size, ArUco / chessboard sizes and where they lie) is stored as JSON in
+`server/configs/screens/` and `server/configs/markers/` - see `configs/README.md` for every field.
+Pick the active pair in the phone app (**Setup** card, before *Connect*), or start with
+`python main.py --screen tv --marker aruco_40cm_tv`. The last choice is remembered in `configs/active.json`.
+Edit or add files while the server runs and tap *Refresh* on the phone. `--screen-w-m / --screen-h-m / --screen-px / --phone-pos`
+still work as one-off overrides of the selected screen.
+
 ### Keys in the OpenCV window
 | key | action |
 |-----|--------|

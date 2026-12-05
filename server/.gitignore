@@ -3,3 +3,4 @@ __pycache__/
 certs/
 
 calibration/
+configs/active.json

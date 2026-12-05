@@ -1,0 +1,11 @@
+{
+  "name": "Chessboard 9x6 (25 mm)",
+  "type": "chessboard",
+  "inner_corners": [9, 6],
+  "square_size_m": 0.025,
+  "distance_from_screen_m": 2.0,
+  "offset_right_m": 0.0,
+  "height_above_floor_m": 0.0,
+  "rotation_deg": 0.0,
+  "notes": "EXAMPLE VALUES. inner_corners = where 4 squares meet (a board with 10x7 squares has 9x6). Measure 10 squares and divide for square_size_m. Same board is used for camera-intrinsics calibration. 'rotation_deg' 0 = the 9-corner row runs left-right."
+}

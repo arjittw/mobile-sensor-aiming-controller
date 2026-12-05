@@ -31,6 +31,7 @@ from typing import Callable, Optional
 import cv2
 import numpy as np
 
+from config_store import ConfigStore, MarkerSpec, ScreenSpec, marker_position_h
 from profiles import CameraProfiles, camera_key
 from sensor_buffer import SensorBuffer, quat_to_matrix
 
@@ -70,6 +71,54 @@ class SharedState:
         self.camera_key: Optional[str] = None
         self.profile: Optional[dict] = None  # profile of the active camera
         self.profile_version = 0  # bumped whenever the active profile changes (GUI thread polls this)
+        # --- screen + marker setup (server/configs/*.json), selectable from the phone
+        self.configs: Optional[ConfigStore] = None
+        self.screen_spec: Optional[ScreenSpec] = None
+        self.marker_spec: Optional[MarkerSpec] = None
+        self.marker_pos_h: Optional[tuple[float, float, float]] = None  # marker centre in the H-frame
+        self.config_version = 0  # bumped whenever screen/marker change (GUI thread polls this)
+        self.overrides: dict = {}  # command-line overrides: width_m, height_m, px_w, px_h, default_position
+        self.detect_px: Callable[[], tuple[int, int]] = lambda: (1920, 1080)
+
+    def active_ids(self) -> dict:
+        return {
+            "screen": self.screen_spec.id if self.screen_spec else None,
+            "marker": self.marker_spec.id if self.marker_spec else None,
+        }
+
+    def apply_setup(self, screen_id: Optional[str] = None, marker_id: Optional[str] = None, persist: bool = True) -> None:
+        """Activate a screen + marker config (None = keep the stored/current one). Raises ValueError with a readable
+        message if a file is missing or invalid; in that case nothing is changed."""
+        if self.configs is None:
+            raise ValueError("config store not available")
+        cur = self.active_ids()
+        stored = self.configs.get_active()
+        screen = self.configs.load_screen(screen_id or cur["screen"] or stored["screen"])
+        marker = self.configs.load_marker(marker_id or cur["marker"] or stored["marker"])
+
+        px_w, px_h = screen.px_w, screen.px_h
+        if not (px_w and px_h):
+            px_w, px_h = self.detect_px()
+        ov = self.overrides
+        cfg = ScreenConfig(
+            width_m=ov.get("width_m") or screen.width_m,
+            height_m=ov.get("height_m") or screen.height_m,
+            px_w=ov.get("px_w") or px_w,
+            px_h=ov.get("px_h") or px_h,
+            origin_px=screen.origin_px,
+            name=screen.name,
+        )
+        pos = ov.get("default_position") or screen.default_phone_pos_m
+        if self.engine is not None:
+            self.engine.set_screen(cfg, pos)
+            if self.engine.mouse is not None:
+                self.engine.mouse.set_geometry(cfg.px_w, cfg.px_h, cfg.origin_px)
+        self.screen_spec, self.marker_spec = screen, marker
+        self.marker_pos_h = marker_position_h(marker, screen)
+        self.config_version += 1
+        if persist:
+            self.configs.set_active(screen.id, marker.id)
+        print(f"[setup] screen '{screen.id}' ({cfg.width_m} x {cfg.height_m} m, {cfg.px_w}x{cfg.px_h}px) + marker '{marker.id}' ({marker.type})")
 
     def set_camera(self, info: dict) -> None:
         """Phone told us which camera it streams -> switch to that camera's calibration profile."""
@@ -142,9 +191,15 @@ class VisionTracker:
     at the SAME resolution that you stream, and fill CAMERA_MATRIX below.
     """
 
+    # Filled in by configure() from server/configs/markers/<id>.json (+ screens/<id>.json for the position)
+    MARKER_TYPE = "aruco"  # "aruco" | "chessboard"
     MARKER_DICT = "DICT_4X4_50"
-    MARKER_SIZE_M = 0.20  # TODO: printed marker side length
-    # Marker centre in the H-frame (x right, y into screen, z up), metres.   TODO: measure
+    MARKER_ID = 0
+    MARKER_SIZE_M = 0.20  # aruco: side of the black square
+    CHESS_CORNERS = (9, 6)  # chessboard: inner corners (cols, rows)
+    CHESS_SQUARE_M = 0.025
+    MARKER_ROTATION_DEG = 0.0
+    # Marker centre in the H-frame (x right, y into screen, z up), metres.
     MARKER_POSITION_H = np.array([0.0, -2.0, -0.9])
     CAMERA_MATRIX: Optional[np.ndarray] = None  # TODO: 3x3 intrinsics
     DIST_COEFFS: Optional[np.ndarray] = None  # TODO
@@ -152,18 +207,48 @@ class VisionTracker:
     def __init__(self) -> None:
         self._detector = None
         self._dict = None
+        self._build_aruco()
+
+    def configure(self, marker: MarkerSpec, position_h: tuple[float, float, float]) -> None:
+        """Switch to another marker (called from the GUI thread when the phone picks a different config)."""
+        self.MARKER_TYPE = marker.type
+        self.MARKER_POSITION_H = np.array(position_h, dtype=float)
+        self.MARKER_ROTATION_DEG = marker.rotation_deg
+        if marker.type == "aruco":
+            self.MARKER_DICT, self.MARKER_ID, self.MARKER_SIZE_M = marker.dictionary, marker.marker_id, marker.marker_size_m
+            self._build_aruco()
+        else:
+            self.CHESS_CORNERS, self.CHESS_SQUARE_M = marker.inner_corners, marker.square_size_m
+
+    def _build_aruco(self) -> None:
+        self._detector = self._dict = None
         try:
             aruco = cv2.aruco
             self._dict = aruco.getPredefinedDictionary(getattr(aruco, self.MARKER_DICT))
             if hasattr(aruco, "ArucoDetector"):  # OpenCV >= 4.7
                 self._detector = aruco.ArucoDetector(self._dict, aruco.DetectorParameters())
-        except Exception as e:  # opencv without aruco module
-            print(f"[vision] ArUco unavailable: {e}")
+        except Exception as e:  # opencv without aruco module / unknown dictionary name
+            print(f"[vision] ArUco unavailable for {self.MARKER_DICT}: {e}")
 
     def process(self, frame_bgr: np.ndarray, q_at_capture: Optional[np.ndarray]) -> VisionResult:
         vis = frame_bgr.copy()
         info = "no marker"
-        if self._dict is not None:
+        if self.MARKER_TYPE == "chessboard":
+            try:
+                gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+                flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_FAST_CHECK
+                found, pts = cv2.findChessboardCorners(gray, self.CHESS_CORNERS, flags)
+                if found:
+                    pts = cv2.cornerSubPix(
+                        gray, pts, (11, 11), (-1, -1), (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001)
+                    )
+                    cv2.drawChessboardCorners(vis, self.CHESS_CORNERS, pts, found)
+                    info = f"chessboard {self.CHESS_CORNERS[0]}x{self.CHESS_CORNERS[1]} found"
+                else:
+                    info = f"chessboard {self.CHESS_CORNERS[0]}x{self.CHESS_CORNERS[1]}: not found"
+            except Exception as e:
+                info = f"chessboard error: {e}"
+        elif self._dict is not None:
             try:
                 if self._detector is not None:
                     corners, ids, _ = self._detector.detectMarkers(frame_bgr)
@@ -171,12 +256,14 @@ class VisionTracker:
                     corners, ids, _ = cv2.aruco.detectMarkers(frame_bgr, self._dict)
                 if ids is not None and len(ids):
                     cv2.aruco.drawDetectedMarkers(vis, corners, ids)
-                    info = f"markers: {', '.join(str(i[0]) for i in ids)}"
+                    seen = [int(i[0]) for i in ids]
+                    info = f"markers: {', '.join(map(str, seen))}" + ("" if self.MARKER_ID in seen else f" (want id {self.MARKER_ID})")
             except Exception as e:
                 info = f"aruco error: {e}"
 
-        # TODO: solvePnP -> camera position in the H-frame. Until then we return None and the
-        #       AimEngine falls back to a fixed, hand-measured standing position.
+        # TODO: solvePnP -> camera position in the H-frame (use self.MARKER_* / CHESS_* for the 3D points and
+        #       self.MARKER_POSITION_H / MARKER_ROTATION_DEG to go marker frame -> H-frame). Until then we return
+        #       None and the AimEngine falls back to a fixed, hand-measured standing position.
         phone_position = None
         return VisionResult(annotated=vis, phone_position=phone_position, info=info)
 
@@ -188,6 +275,8 @@ class ScreenConfig:
     height_m: float = 0.40
     px_w: int = 1920
     px_h: int = 1080
+    origin_px: tuple[int, int] = (0, 0)  # top-left of this display in the OS desktop (multi-monitor setups)
+    name: str = ""
 
 
 @dataclass
@@ -216,6 +305,15 @@ class AimEngine:
         self.state = AimState(phone_position=self._default_pos.copy())
         self.mouse: "MouseDriver | None" = None
         self.on_calibrated: Optional[Callable[[float], None]] = None  # called with yaw offset (deg) after calibrate()
+
+    # ---- setup
+    def set_screen(self, screen: ScreenConfig, default_position) -> None:
+        """Switch to another physical screen. The vision position belonged to the old marker/screen -> dropped."""
+        with self._lock:
+            self.screen = screen
+            self._default_pos = np.array(default_position, dtype=float)
+            self._pos = None
+            self._filtered = None
 
     # ---- inputs
     def set_phone_position(self, pos: np.ndarray) -> None:
@@ -303,6 +401,7 @@ class MouseDriver(threading.Thread):
         self._target: Optional[tuple[float, float]] = None
         self._period = 1.0 / rate_hz
         self._size = (px_w, px_h)
+        self._origin = (0, 0)
         self._pg = None
         self._down = False
         try:
@@ -313,6 +412,11 @@ class MouseDriver(threading.Thread):
             self._pg = pyautogui
         except Exception as e:
             print(f"[mouse] pyautogui unavailable ({e}); mouse control disabled")
+
+    def set_geometry(self, px_w: int, px_h: int, origin: tuple[int, int] = (0, 0)) -> None:
+        """Size of the target display and where its top-left corner sits in the OS desktop."""
+        self._size = (px_w, px_h)
+        self._origin = origin
 
     def set_target(self, x: float, y: float) -> None:
         self._target = (x, y)
@@ -333,8 +437,8 @@ class MouseDriver(threading.Thread):
             tgt = self._target
             if not (self.enabled and self._pg and tgt):
                 continue
-            x = int(min(max(tgt[0], 0), self._size[0] - 1))
-            y = int(min(max(tgt[1], 0), self._size[1] - 1))
+            x = int(min(max(tgt[0], 0), self._size[0] - 1)) + self._origin[0]
+            y = int(min(max(tgt[1], 0), self._size[1] - 1)) + self._origin[1]
             if (x, y) != last:
                 try:
                     self._pg.moveTo(x, y, _pause=False)
