@@ -15,7 +15,9 @@ World frame used for all geometry (metres), "H-frame":
     screen plane is Y = 0.  Floor marker lives at some (mx, my<0, mz<0) you measured.
 
 Phone orientation from the sensor is device->earth (ENU: x East, y North, z Up). We assume the
-screen is vertical and treat ENU as H-frame rotated about Z by `yaw_offset` (found by calibration).
+screen is vertical and treat ENU as H-frame rotated about Z by `yaw_offset`. `yaw_offset` is measured by VISION
+(the marker pose gives the camera's heading in the H-frame; compared with the IMU it gives the offset) every time the
+marker is seen - no manual calibration needed. The "re-centre" button is only an optional hand trim on top.
 The phone points along its own +Y axis (the TOP EDGE, like a remote / laser pointer), so the back camera
 (-Z) looks DOWN at the floor while aiming.
 
@@ -245,10 +247,19 @@ class VisionTracker:
     MIN_MARKER_PX = 18.0  # sqrt(area) of the marker in the image below which the pose is too noisy to use
     MAX_REPROJ_BASE_PX = 2.0  # reprojection gate = base + per_px * long image side
     MAX_REPROJ_PER_PX = 0.003
-    GRAVITY_WEIGHT_PX_PER_DEG = 0.2  # score = reproj_px + weight * (gravity disagreement in degrees)
-    JUMP_REJECT_M = 1.0  # a new position further than this from the last one is suspicious ...
-    JUMP_ACCEPT_AFTER = 5  # ... until it was seen this many frames in a row
-    MEMORY_S = 3.0  # how long the last position is trusted as reference for the labelling choice
+    # Picking between the two IPPE solutions: the wrong one of a pair usually differs from "gravity" by 20-60 deg while the
+    # IMU is good to 1-3 deg, so gravity must clearly beat a ~1 px reprojection difference (was 0.2 px/deg = too weak).
+    GRAVITY_WEIGHT_PX_PER_DEG = 1.0  # score = reproj_px + weight * (gravity disagreement in degrees)
+    MAX_TILT_DEG = 20.0  # a pose whose "up" disagrees with the IMU's gravity by more than this is garbage -> frame dropped
+    # "Teleport" gate. A step is plausible if it is shorter than BASE + SPEED * (time since the last accepted fix).
+    JUMP_BASE_M = 0.35
+    JUMP_SPEED_MPS = 2.5
+    JUMP_ACCEPT_AFTER = 5  # an implausible position is only believed after this many frames ...
+    JUMP_CONFIRM_RADIUS_M = 0.25  # ... that all agree with EACH OTHER (before: any 5 rejections in a row counted)
+    JUMP_CONFIRM_WINDOW_S = 1.5
+    MEMORY_S = 5.0  # how long the last position is used as reference
+    # Labelling choice for symmetric boards (see _pick_labelling)
+    HEADING_MIN_HORIZ = 0.35  # |horizontal part of the phone's top-edge vector| needed to use the aim-at-screen prior
 
     def __init__(self) -> None:
         self._detector = None
@@ -257,7 +268,9 @@ class VisionTracker:
         self.prior_position_h = np.array([0.0, -2.0, -0.2])  # expected standing position (set by main.py)
         self._last_pos: Optional[np.ndarray] = None
         self._last_t = 0.0
-        self._reject_run = 0
+        self._pend_pos: Optional[np.ndarray] = None  # candidate for a confirmed jump
+        self._pend_n = 0
+        self._pend_t = 0.0
 
     def configure(self, marker: MarkerSpec, position_h: tuple[float, float, float]) -> None:
         """Switch to another marker (called from the GUI thread when the phone picks a different config)."""
@@ -269,7 +282,7 @@ class VisionTracker:
             self._build_aruco()
         else:
             self.CHESS_CORNERS, self.CHESS_SQUARE_M = marker.inner_corners, marker.square_size_m
-        self._last_pos, self._reject_run = None, 0  # the old position belonged to the old marker
+        self._last_pos, self._pend_pos, self._pend_n = None, None, 0  # the old position belonged to the old marker
 
     def _build_aruco(self) -> None:
         self._detector = self._dict = None
@@ -285,8 +298,14 @@ class VisionTracker:
 
     # ------------------------------------------------------------------ main entry
     def process(
-        self, frame_bgr: np.ndarray, q_at_capture: Optional[np.ndarray] = None, screen_angle: int = 0
+        self,
+        frame_bgr: np.ndarray,
+        q_at_capture: Optional[np.ndarray] = None,
+        screen_angle: int = 0,
+        yaw_ref: Optional[float] = None,
     ) -> VisionResult:
+        """`yaw_ref` = the engine's current ENU->H heading offset (rad) if it is trustworthy, else None. It is only used
+        to tell apart the equally good labellings of a symmetric chessboard."""
         vis = frame_bgr.copy()
         h, w = vis.shape[:2]
         img_pts, info = self._detect(frame_bgr, vis)
@@ -295,7 +314,7 @@ class VisionTracker:
             return res
         K, D, guessed = self._intrinsics(w, h)
         try:
-            self._estimate(img_pts, K, D, q_at_capture, screen_angle, res, vis)
+            self._estimate(img_pts, K, D, q_at_capture, screen_angle, res, vis, yaw_ref)
         except cv2.error as e:
             res.info = f"{info} | pose error: {e}"
             return res
@@ -388,7 +407,7 @@ class VisionTracker:
                 sols.append((rv, tv))
         return sols
 
-    def _evaluate(self, obj, img, rv, tv, K, D, R_d2e: Optional[np.ndarray]) -> Optional[dict]:
+    def _evaluate(self, obj, img, rv, tv, K, D, R_d2e: Optional[np.ndarray], last_pos: Optional[np.ndarray] = None) -> Optional[dict]:
         """Camera pose in the H-frame for one candidate + its quality; None if physically impossible."""
         rv = np.asarray(rv, dtype=np.float64).reshape(3, 1)
         tv = np.asarray(tv, dtype=np.float64).reshape(3, 1)
@@ -400,54 +419,89 @@ class VisionTracker:
         err = float(np.sqrt(np.mean(np.sum((proj.reshape(-1, 2) - img) ** 2, axis=1))))
         R_mh = rot_z(np.radians(self.MARKER_ROTATION_DEG))  # marker -> H
         R_ch = R_mh @ R_cm.T  # camera -> H
+        R_dh = R_ch @ CAM_FROM_DEVICE  # device -> H as seen by VISION
+        pos = R_mh @ cam_m + self.MARKER_POSITION_H
+        top = R_dh[:, 1]  # the phone's top edge (the aiming axis) in the H-frame
         tilt = 0.0
         yaw = None
         if R_d2e is not None:
-            # Rz(yaw) = (device->H from vision) * (device->ENU from IMU)^T ; a perfect pose gives a pure rotation about Z
-            M = R_ch @ CAM_FROM_DEVICE @ R_d2e.T
-            tilt = float(np.degrees(np.arccos(np.clip(M[2, 2], -1.0, 1.0))))
-            yaw = float(np.arctan2(M[1, 0], M[0, 0]))
+            # gravity: the "up" the marker sees, written in device coordinates, must equal the IMU's "up"
+            tilt = float(np.degrees(np.arccos(np.clip(float(np.dot(R_dh[2], R_d2e[2])), -1.0, 1.0))))
+            # Heading offset Rz(yaw) with  Rz(yaw) * (device axes in ENU) ~= (device axes in H). Least-squares over all three
+            # device axes (closed form): far less sensitive to a small tilt error than reading one matrix element, because
+            # an axis that is nearly vertical simply contributes (almost) nothing.
+            a, b = R_d2e, R_dh
+            yaw = float(np.arctan2(np.sum(a[0] * b[1] - a[1] * b[0]), np.sum(a[0] * b[0] + a[1] * b[1])))
+        score = err
+        if R_d2e is not None:
+            score += self.GRAVITY_WEIGHT_PX_PER_DEG * tilt
+        elif last_pos is not None:  # no IMU: prefer the solution that continues the track
+            score += 3.0 * float(np.linalg.norm(pos - last_pos))
         return {
             "obj": obj,
             "rv": rv,
             "tv": tv,
             "err": err,
-            "pos": R_mh @ cam_m + self.MARKER_POSITION_H,
+            "pos": pos,
             "tilt": tilt,
             "yaw": yaw,
-            "score": err + (self.GRAVITY_WEIGHT_PX_PER_DEG * tilt if R_d2e is not None else 0.0),
+            "top": top,
+            "score": score,
         }
 
-    def _reference_position(self, now: float) -> np.ndarray:
-        if self._last_pos is not None and now - self._last_t < self.MEMORY_S:
-            return self._last_pos
-        return self.prior_position_h
+    @staticmethod
+    def _wrap(a: float) -> float:
+        return float(np.arctan2(np.sin(a), np.cos(a)))
 
-    def _estimate(self, img, K, D, q_at_capture, screen_angle, res: VisionResult, vis: np.ndarray) -> None:
+    def _pick_labelling(self, cands: list[dict], yaw_ref: Optional[float], now: float) -> tuple[dict, str]:
+        """A symmetric chessboard (7x7 corners looks identical turned by 90 deg, any board by 180 deg) gives several equally
+        good poses that differ only by a rotation about the marker centre. The old rule 'nearest to the last/default
+        position' is a coin flip whenever the user stands within ~1 m of the board (the candidates are then closer to
+        each other than to the default position) and, once wrong, stays wrong. What really tells them apart is the
+        HEADING, because every wrong labelling turns the phone's heading by 90 / 180 deg:
+
+          1. yaw_ref known (the engine already locked the ENU->H heading, kept alive by the IMU): the labelling whose
+             implied heading offset matches it wins - this is continuity, it survives walking around and fast turns.
+          2. otherwise: the user is aiming at the screen, so the phone's top edge must point from where it stands
+             towards the screen centre. That is true to well within +-45 deg in practice, which is all that is needed.
+          3. last resort: nearest to the last position / the expected standing position.
+        """
+        if len(cands) == 1:
+            return cands[0], "single"
+        if yaw_ref is not None and all(c["yaw"] is not None for c in cands):
+            return min(cands, key=lambda c: abs(self._wrap(c["yaw"] - yaw_ref))), "imu-heading"
+        if all(float(np.hypot(c["top"][0], c["top"][1])) > self.HEADING_MIN_HORIZ for c in cands):
+            def aim_err(c: dict) -> float:
+                heading = np.arctan2(c["top"][1], c["top"][0])
+                to_screen = np.arctan2(-c["pos"][1], -c["pos"][0])
+                return abs(self._wrap(heading - to_screen))
+
+            return min(cands, key=aim_err), "aim-prior"
+        ref = self._last_pos if (self._last_pos is not None and now - self._last_t < self.MEMORY_S) else self.prior_position_h
+        return min(cands, key=lambda c: float(np.linalg.norm(c["pos"] - ref))), "position"
+
+    def _estimate(self, img, K, D, q_at_capture, screen_angle, res: VisionResult, vis: np.ndarray, yaw_ref: Optional[float] = None) -> None:
         now = time.time()
         h, w = vis.shape[:2]
         # Gravity / heading checks need to know how the camera sits in the phone: only known for the upright portrait stream.
         R_d2e = quat_to_matrix(q_at_capture) if (q_at_capture is not None and int(screen_angle) % 360 == 0) else None
+        recent = self._last_pos if (self._last_pos is not None and now - self._last_t < self.MEMORY_S) else None
 
         per_labelling = []
         for obj in self._object_variants():
-            cands = [self._evaluate(obj, img, rv, tv, K, D, R_d2e) for rv, tv in self._solve(obj, img, K, D)]
+            cands = [self._evaluate(obj, img, rv, tv, K, D, R_d2e, recent) for rv, tv in self._solve(obj, img, K, D)]
             cands = [c for c in cands if c is not None]
             if cands:
                 per_labelling.append(min(cands, key=lambda c: c["score"]))
         if not per_labelling:
             res.info += " | no valid pose"
             return
-        if len(per_labelling) > 1:  # ambiguous chessboard labelling -> closest to where we expect the user
-            ref = self._reference_position(now)
-            best = min(per_labelling, key=lambda c: float(np.linalg.norm(c["pos"] - ref)))
-        else:
-            best = per_labelling[0]
+        best, how = self._pick_labelling(per_labelling, yaw_ref, now)
 
         # polish with Levenberg-Marquardt, keep it only if it really is better
         try:
             rv2, tv2 = cv2.solvePnPRefineLM(best["obj"], img, K, D, best["rv"].copy(), best["tv"].copy())
-            ref_c = self._evaluate(best["obj"], img, rv2, tv2, K, D, R_d2e)
+            ref_c = self._evaluate(best["obj"], img, rv2, tv2, K, D, R_d2e, recent)
             if ref_c is not None and ref_c["err"] <= best["err"]:
                 best = ref_c
         except cv2.error:
@@ -462,14 +516,27 @@ class VisionTracker:
         if best["err"] > max_err:
             res.info += f" | rejected: reprojection {best['err']:.1f}px > {max_err:.1f}px"
             return
+        if R_d2e is not None and best["tilt"] > self.MAX_TILT_DEG:
+            # pose and IMU disagree about which way is up: planar-pose flip, or the IMU sample is not from this frame
+            res.info += f" | rejected: marker 'up' disagrees with IMU gravity by {best['tilt']:.0f} deg"
+            return
         pos = best["pos"]
-        if self._last_pos is not None and now - self._last_t < self.MEMORY_S:
-            if float(np.linalg.norm(pos - self._last_pos)) > self.JUMP_REJECT_M:
-                self._reject_run += 1
-                if self._reject_run < self.JUMP_ACCEPT_AFTER:
-                    res.info += f" | jump {np.linalg.norm(pos - self._last_pos):.2f} m ignored ({self._reject_run})"
+        if recent is not None:
+            step = float(np.linalg.norm(pos - recent))
+            allowed = self.JUMP_BASE_M + self.JUMP_SPEED_MPS * (now - self._last_t)
+            if step > allowed:
+                # believe a big jump only when several frames in a row agree with EACH OTHER
+                if self._pend_pos is not None and now - self._pend_t < self.JUMP_CONFIRM_WINDOW_S and float(
+                    np.linalg.norm(pos - self._pend_pos)
+                ) < self.JUMP_CONFIRM_RADIUS_M:
+                    self._pend_n += 1
+                else:
+                    self._pend_n = 1
+                self._pend_pos, self._pend_t = pos.copy(), now
+                if self._pend_n < self.JUMP_ACCEPT_AFTER:
+                    res.info += f" | jump {step:.2f} m ignored ({self._pend_n}/{self.JUMP_ACCEPT_AFTER})"
                     return
-        self._reject_run = 0
+        self._pend_pos, self._pend_n = None, 0
         self._last_pos, self._last_t = pos.copy(), now
 
         # ---- result
@@ -489,6 +556,8 @@ class VisionTracker:
         )
         if best["yaw"] is not None:
             res.info += f" | tilt {best['tilt']:.0f}deg"
+        if how not in ("single",):
+            res.info += f" | label:{how}"
 
 
 # --------------------------------------------------------------------------- aiming geometry
@@ -514,6 +583,8 @@ class AimState:
     distance_screen_m: float = 0.0  # perpendicular distance phone -> screen plane
     distance_centre_m: float = 0.0  # straight-line distance phone -> screen centre
     yaw_offset_deg: float = 0.0
+    yaw_age_s: Optional[float] = None  # seconds since the heading was last confirmed by the marker / a manual calibrate
+    trim_deg: tuple[float, float] = (0.0, 0.0)  # (yaw, pitch) hand-trim from the optional re-centre
 
 
 class OneEuroFilter:
@@ -559,6 +630,11 @@ class AimEngine:
     """
 
     POSITION_JUMP_M = 0.5  # a vision fix further away than this from the filtered one = the user walked -> follow at once
+    YAW_BLEND = 0.08  # weight of one vision heading sample once locked (1 deg of heading = ~12 cm on the screen at 2 m!)
+    YAW_STALE_S = 30.0  # after this long without the marker the heading is no longer trusted as reference (IMU may have drifted)
+    YAW_OUTLIER_RAD = np.radians(35.0)  # a sample this far from the locked heading must repeat before it is believed
+    YAW_OUTLIER_CONFIRM = 8
+    CALIBRATE_RELOCK_RAD = np.radians(30.0)  # re-centre error above this = the heading is wrong, not just the way you hold the phone
 
     def __init__(self, screen: ScreenConfig, default_position=(0.0, -2.0, -0.2), smoothing: float = 0.35):
         self.screen = screen
@@ -567,6 +643,13 @@ class AimEngine:
         self._pos: Optional[np.ndarray] = None
         self._pos_time = 0.0
         self.yaw_offset = 0.0  # rad, rotates ENU heading into the screen frame
+        self._yaw_ref_time = 0.0  # when yaw_offset was last confirmed by vision / a manual calibration (0 = never)
+        self._yaw_pending: Optional[tuple[float, int]] = None
+        self.trim_yaw = 0.0  # rad  - optional hand trim from calibrate() while the marker supplies the heading
+        self.trim_pitch = 0.0  # rad
+        # (aim point - camera) in DEVICE coordinates, metres. The camera sits a few cm away from the phone's top edge /
+        # centre; once the phone is tilted that lever arm moves the ray origin. (0,0,0) = the ray starts at the camera.
+        self.aim_origin_dev = np.zeros(3)
         self._smooth = smoothing  # 1 = no smoothing, smaller = steadier (and a little laggier)
         self._filter = self._make_filter()
         self._latest_q: Optional[np.ndarray] = None
@@ -604,12 +687,46 @@ class AimEngine:
                 self._pos = 0.7 * self._pos + 0.3 * pos
             self._pos_time = time.time()
 
-    def set_vision_yaw(self, yaw_rad: float, weight: float = 0.15) -> None:
-        """Heading offset measured by vision (see VisionResult.yaw_offset_rad). Blended on the circle, so it also
-        works as drift correction for a gyro-only (relative) orientation source."""
+    @staticmethod
+    def _wrap(a: float) -> float:
+        return float(np.arctan2(np.sin(a), np.cos(a)))
+
+    def yaw_reference(self) -> Optional[float]:
+        """The current ENU->H heading offset if it was confirmed recently, else None. VisionTracker uses it to pick the
+        right labelling of a symmetric chessboard."""
         with self._lock:
-            err = np.arctan2(np.sin(yaw_rad - self.yaw_offset), np.cos(yaw_rad - self.yaw_offset))
-            self.yaw_offset = float(self.yaw_offset + weight * err)
+            if self._yaw_ref_time and time.time() - self._yaw_ref_time < self.YAW_STALE_S:
+                return self.yaw_offset
+        return None
+
+    def set_vision_yaw(self, yaw_rad: float, weight: Optional[float] = None, tilt_deg: float = 0.0) -> None:
+        """Heading offset measured by vision (VisionResult.yaw_offset_rad): the marker is the compass, so no manual
+        calibration is needed and a drifting / magnetically disturbed IMU heading is corrected whenever the marker is
+        seen. The first sample (or the first after the marker was lost for YAW_STALE_S) snaps; later ones are blended on
+        the circle, weighted down when the marker pose and gravity disagree (`tilt_deg`); a sample far from the locked
+        heading is ignored until it repeats (so one bad frame cannot swing the aim)."""
+        now = time.time()
+        with self._lock:
+            w = self.YAW_BLEND if weight is None else weight
+            err = self._wrap(yaw_rad - self.yaw_offset)
+            fresh = self._yaw_ref_time > 0 and now - self._yaw_ref_time < self.YAW_STALE_S
+            snap = not fresh
+            if fresh and abs(err) > self.YAW_OUTLIER_RAD:
+                prev, n = self._yaw_pending if self._yaw_pending is not None else (yaw_rad, 0)
+                n = n + 1 if abs(self._wrap(yaw_rad - prev)) < np.radians(8.0) else 1
+                self._yaw_pending = (yaw_rad, n)
+                if n < self.YAW_OUTLIER_CONFIRM:
+                    return
+                snap = True
+            if snap:
+                self.yaw_offset = float(yaw_rad)
+                if self._filter is not None:
+                    self._filter.reset()
+            else:
+                w *= float(np.clip(1.0 - tilt_deg / 12.0, 0.2, 1.0))
+                self.yaw_offset = float(self.yaw_offset + w * err)
+            self._yaw_pending = None
+            self._yaw_ref_time = now
 
     def on_orientation(self, q: np.ndarray) -> None:
         """Called from the network thread for EVERY orientation sample (60+ Hz)."""
@@ -627,6 +744,8 @@ class AimEngine:
                 distance_screen_m=float(-pos[1]),
                 distance_centre_m=float(np.linalg.norm(pos)),
                 yaw_offset_deg=float(np.degrees(self.yaw_offset)),
+                yaw_age_s=(now - self._yaw_ref_time) if self._yaw_ref_time else None,
+                trim_deg=(float(np.degrees(self.trim_yaw)), float(np.degrees(self.trim_pitch))),
             )
             if hit is not None:
                 st.hit_m = hit
@@ -639,27 +758,56 @@ class AimEngine:
             self.mouse.set_target(*st.hit_px)
 
     def calibrate(self) -> None:
-        """User points the phone at the exact screen centre and presses calibrate: that fixes the
-        unknown angle between 'magnetic/arbitrary north' and the screen's normal."""
+        """OPTIONAL re-centre: point at the exact screen centre and press it.
+
+        * Heading is normally supplied by the marker (set_vision_yaw), so a small error here is NOT a heading error - it is
+          how you hold the phone / a small bias of the pointing axis. That is stored as a hand trim (yaw + pitch) on top
+          of the vision heading, so the marker does not overwrite it a second later.
+        * If the error is large (> 30 deg), or there is no fresh vision heading (marker never seen, or no camera), the
+          heading itself is wrong: it is re-set as before (the old behaviour) and saved to the camera profile.
+        """
         with self._lock:
             if self._latest_q is None:
                 return
             pos = self._current_position()
-            d = quat_to_matrix(self._latest_q) @ AIM_AXIS
-            want = np.arctan2(-pos[1], -pos[0])  # heading (atan2(y,x)) from phone to screen centre
-            have = np.arctan2(d[1], d[0])
-            self.yaw_offset = float(want - have)
+            d = self._dir_h(self._latest_q)  # without trim
+            want_az = float(np.arctan2(-pos[1], -pos[0]))  # heading from the phone to the screen centre
+            to_c = -pos / max(float(np.linalg.norm(pos)), 1e-6)
+            want_el = float(np.arcsin(np.clip(to_c[2], -1.0, 1.0)))
+            have_az = float(np.arctan2(d[1], d[0]))
+            have_el = float(np.arcsin(np.clip(d[2], -1.0, 1.0)))
+            err_az = self._wrap(want_az - have_az)
+            now = time.time()
+            fresh = self._yaw_ref_time > 0 and now - self._yaw_ref_time < self.YAW_STALE_S
+            relock = (not fresh) or abs(err_az) > self.CALIBRATE_RELOCK_RAD
+            if relock:
+                self.yaw_offset = self._wrap(self.yaw_offset + err_az)
+                self.trim_yaw = 0.0
+                self._yaw_ref_time, self._yaw_pending = now, None
+            else:
+                self.trim_yaw = err_az
+            self.trim_pitch = want_el - have_el
             if self._filter is not None:
                 self._filter.reset()
-        deg = float(np.degrees(self.yaw_offset))
-        print(f"[aim] calibrated, yaw offset = {deg:.1f} deg")
-        if self.on_calibrated is not None:
-            self.on_calibrated(deg)
+            yaw_deg = float(np.degrees(self.yaw_offset))
+        if relock:
+            print(f"[aim] heading set by calibration, yaw offset = {yaw_deg:.1f} deg")
+            if self.on_calibrated is not None:
+                self.on_calibrated(yaw_deg)
+        else:
+            print(f"[aim] re-centred: trim yaw {np.degrees(self.trim_yaw):+.1f} deg, pitch {np.degrees(self.trim_pitch):+.1f} deg (heading comes from the marker)")
+
+    def clear_trim(self) -> None:
+        with self._lock:
+            self.trim_yaw = self.trim_pitch = 0.0
 
     def set_yaw_offset_deg(self, deg: Optional[float]) -> None:
-        """Load a stored calibration (None = this camera was never calibrated -> reset to 0)."""
+        """Load a stored calibration as a STARTING GUESS (None = this camera was never calibrated -> 0). It is deliberately not
+        marked as confirmed: the first marker sighting replaces it."""
         with self._lock:
             self.yaw_offset = float(np.radians(deg)) if deg is not None else 0.0
+            self._yaw_ref_time = 0.0
+            self._yaw_pending = None
             if self._filter is not None:
                 self._filter.reset()
 
@@ -669,14 +817,27 @@ class AimEngine:
         # AimState.position_age_s tells the GUI how old it is. A new screen/marker config drops it.
         return self._pos if self._pos is not None else self._default_pos
 
-    def _ray_to_screen(self, q: np.ndarray, pos: np.ndarray) -> Optional[tuple[float, float]]:
-        d = quat_to_matrix(q) @ AIM_AXIS  # pointing direction in ENU
+    def _rot_enu_to_h(self, v: np.ndarray) -> np.ndarray:
         c, s = np.cos(self.yaw_offset), np.sin(self.yaw_offset)
-        d = np.array([c * d[0] - s * d[1], s * d[0] + c * d[1], d[2]])  # ENU -> H-frame
+        return np.array([c * v[0] - s * v[1], s * v[0] + c * v[1], v[2]])
+
+    def _dir_h(self, q: np.ndarray) -> np.ndarray:
+        """Pointing direction (device +Y) in the H-frame, WITHOUT the hand trim."""
+        return self._rot_enu_to_h(quat_to_matrix(q) @ AIM_AXIS)
+
+    def _ray_to_screen(self, q: np.ndarray, pos: np.ndarray) -> Optional[tuple[float, float]]:
+        d = self._dir_h(q)
+        if self.trim_yaw or self.trim_pitch:  # optional re-centre trim, applied as azimuth / elevation offsets
+            az = np.arctan2(d[1], d[0]) + self.trim_yaw
+            el = np.arcsin(np.clip(d[2], -1.0, 1.0)) + self.trim_pitch
+            d = np.array([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)])
         if d[1] <= 1e-3:  # pointing away from / parallel to the screen
             return None
-        t = -pos[1] / d[1]
-        hit = pos + t * d
+        origin = pos
+        if np.any(self.aim_origin_dev):  # ray starts at the aim point, not at the camera
+            origin = pos + self._rot_enu_to_h(quat_to_matrix(q) @ self.aim_origin_dev)
+        t = -origin[1] / d[1]
+        hit = origin + t * d
         return float(hit[0]), float(hit[2])
 
     def _to_pixels(self, hit_m: tuple[float, float]) -> tuple[float, float]:

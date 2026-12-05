@@ -179,6 +179,62 @@ class VisionGeometry(unittest.TestCase):
         frame = render_plane(corners, canvas, self.marker_h, 0.0, pos, look_down_camera(pos, self.marker_h))
         self._check(frame, pos, tol=0.08)
 
+    # ---- symmetric chessboard: the labelling must come from the HEADING, not from "nearest to the default position"
+    def _chess_setup(self):
+        marker = np.array([0.0, -0.845, -1.04])  # the user's real board: 7x7 corners, 4.25 cm squares, 0.845 m from the screen
+        self.tracker.configure(marker_spec("chessboard", inner_corners=(7, 7), square_size_m=0.0425), tuple(marker))
+        self.tracker.prior_position_h = np.array([0.0, -2.0, -0.2])  # monitor.json default: 2 m away = far from the truth
+        canvas, corners = chess_canvas(7, 7, 0.0425)
+        return marker, canvas, corners
+
+    def test_chessboard_near_screen_no_wrong_labelling(self):
+        marker, canvas, corners = self._chess_setup()
+        for dx, dy in [(0.1, 0.1), (0.2, -0.15), (-0.2, 0.15), (-0.15, -0.1), (0.05, 0.0)]:
+            pos = marker + np.array([dx, dy, 0.84])
+            R = look_down_camera(pos, pos + np.array([0.0, 0.0, -0.8]), roll_deg=15)  # top edge towards the screen
+            frame = render_plane(corners, canvas, marker, 0.0, pos, R)
+            self.tracker._last_pos = None
+            res = self.tracker.process(frame, matrix_to_quat(rot_z(-np.radians(40)) @ R @ CAM_FROM_DEVICE))
+            self.assertIsNotNone(res.phone_position, res.info)
+            self.assertLess(float(np.linalg.norm(res.phone_position - pos)), 0.03, f"offset {dx, dy}: {res.info}")
+            self.assertAlmostEqual(res.distance_screen_m, -pos[1], delta=0.03)
+
+    def test_chessboard_known_heading_beats_aim_prior(self):
+        """Phone turned 80 deg away from the screen (so 'aiming at the screen' would pick the wrong labelling): the engine's
+        locked heading offset still gets it right."""
+        marker, canvas, corners = self._chess_setup()
+        pos = marker + np.array([0.15, 0.1, 0.84])
+        R = look_down_camera(pos, pos + np.array([0.0, 0.0, -0.8]), roll_deg=80)
+        frame = render_plane(corners, canvas, marker, 0.0, pos, R)
+        yaw = np.radians(-25.0)
+        q = matrix_to_quat(rot_z(-yaw) @ R @ CAM_FROM_DEVICE)
+        res = self.tracker.process(frame, q, 0, yaw_ref=yaw + np.radians(8))  # reference only has to be within 45 deg
+        self.assertIsNotNone(res.phone_position, res.info)
+        self.assertLess(float(np.linalg.norm(res.phone_position - pos)), 0.03, res.info)
+        self.assertAlmostEqual(res.yaw_offset_rad, yaw, delta=np.radians(1.0))
+
+    def test_gravity_disagreement_rejects_the_frame(self):
+        size = 0.4
+        self.tracker.configure(marker_spec("aruco", marker_size_m=size, marker_id=0), tuple(self.marker_h))
+        canvas, corners = aruco_canvas(size)
+        pos = np.array([0.1, -3.0, -0.2])
+        R = look_down_camera(pos, self.marker_h)
+        frame = render_plane(corners, canvas, self.marker_h, 0.0, pos, R)
+        tilted = matrix_to_quat(rot_z(0.3) @ R @ CAM_FROM_DEVICE @ np.array([[1, 0, 0], [0, np.cos(0.8), -np.sin(0.8)], [0, np.sin(0.8), np.cos(0.8)]]))
+        res = self.tracker.process(frame, tilted)
+        self.assertIsNone(res.phone_position)
+        self.assertIn("gravity", res.info)
+
+    def test_inconsistent_jumps_are_never_confirmed(self):
+        size = 0.4
+        self.tracker.configure(marker_spec("aruco", marker_size_m=size, marker_id=0), tuple(self.marker_h))
+        canvas, corners = aruco_canvas(size)
+        mk = lambda p: render_plane(corners, canvas, self.marker_h, 0.0, np.array(p), look_down_camera(np.array(p), self.marker_h))
+        self.assertIsNotNone(self.tracker.process(mk([0.0, -3.0, -0.2]), None).phone_position)
+        spots = [mk([2.0, -3.5, -0.2]), mk([-2.0, -3.5, -0.2]), mk([0.0, -5.0, -0.2])]  # three different wrong places, 3 x 3 frames
+        for i in range(9):
+            self.assertIsNone(self.tracker.process(spots[i % 3], None).phone_position, f"frame {i}")
+
     def test_teleport_is_rejected_until_confirmed(self):
         size = 0.4
         self.tracker.configure(marker_spec("aruco", marker_size_m=size, marker_id=0), tuple(self.marker_h))
@@ -246,9 +302,69 @@ class AimMath(unittest.TestCase):
 
     def test_vision_yaw_blends_on_the_circle(self):
         e = self.make()
-        e.yaw_offset = np.radians(179.0)
+        e.set_vision_yaw(np.radians(179.0))  # first sample snaps (no heading known yet)
+        self.assertAlmostEqual(np.degrees(e.yaw_offset), 179.0, delta=0.01)
         e.set_vision_yaw(np.radians(-179.0), weight=1.0)  # 2 degrees away across the +-180 seam
         self.assertAlmostEqual(np.degrees(e.yaw_offset) % 360, 181.0, delta=0.01)
+
+    def test_vision_yaw_ignores_lone_outliers_but_follows_a_real_change(self):
+        e = self.make()
+        e.set_vision_yaw(np.radians(10.0))
+        e.set_vision_yaw(np.radians(100.0))  # one bad frame (labelling flip, bad pose)
+        self.assertAlmostEqual(np.degrees(e.yaw_offset), 10.0, delta=0.01)
+        for _ in range(e.YAW_OUTLIER_CONFIRM):  # ... but a consistent new heading (IMU re-initialised) is accepted
+            e.set_vision_yaw(np.radians(100.0))
+        self.assertAlmostEqual(np.degrees(e.yaw_offset), 100.0, delta=0.01)
+
+    def test_yaw_reference_expires(self):
+        e = self.make()
+        self.assertIsNone(e.yaw_reference())
+        e.set_vision_yaw(np.radians(20.0))
+        self.assertAlmostEqual(e.yaw_reference(), np.radians(20.0))
+        e._yaw_ref_time -= e.YAW_STALE_S + 1
+        self.assertIsNone(e.yaw_reference())
+        e.set_vision_yaw(np.radians(50.0))  # stale -> snaps instead of blending
+        self.assertAlmostEqual(np.degrees(e.yaw_offset), 50.0, delta=0.01)
+
+    def test_stored_profile_yaw_is_only_a_starting_guess(self):
+        e = self.make()
+        e.set_yaw_offset_deg(33.0)
+        self.assertIsNone(e.yaw_reference())  # not trusted for the labelling choice
+        e.set_vision_yaw(np.radians(-120.0))  # first marker sighting replaces it at once
+        self.assertAlmostEqual(np.degrees(e.yaw_offset), -120.0, delta=0.01)
+
+    def test_calibrate_with_marker_heading_is_only_a_trim(self):
+        e = self.make()
+        e.set_vision_yaw(np.radians(-70.0))  # marker says: ENU -> H is -70 deg
+        q_here = self.quat_pointing(165, 0)  # IMU heading 165 -> H heading 165 - 70 = 95: aims 5 deg left of the centre (90)
+        e.on_orientation(q_here)
+        yaw_before = e.yaw_offset
+        e.calibrate()
+        self.assertAlmostEqual(e.yaw_offset, yaw_before)  # heading untouched
+        self.assertGreater(abs(e.trim_yaw), 0.0)
+        e.on_orientation(q_here)
+        self.assertAlmostEqual(e.state.hit_px[0], 1000, delta=2)  # but the cursor is now centred
+        e.set_vision_yaw(np.radians(-70.0))  # the marker does not wipe the trim
+        e.on_orientation(q_here)
+        self.assertAlmostEqual(e.state.hit_px[0], 1000, delta=2)
+
+    def test_calibrate_with_wrong_heading_relocks_it(self):
+        e = self.make()
+        e.set_vision_yaw(np.radians(0.0))
+        q = self.quat_pointing(20, 0)  # H heading 20 deg but we aim at the centre (90 deg): heading is 70 deg wrong
+        e.on_orientation(q)
+        e.calibrate()
+        e.on_orientation(q)
+        self.assertAlmostEqual(e.state.hit_px[0], 1000, delta=2)
+        self.assertAlmostEqual(np.degrees(e.yaw_offset), 70.0, delta=0.5)
+        self.assertEqual(e.trim_yaw, 0.0)
+
+    def test_aim_origin_lever_arm(self):
+        e = self.make(pos=(0.0, -2.0, 0.0))
+        e.aim_origin_dev = np.array([0.0, 0.0, 0.1])  # aim point 10 cm out of the screen side of the camera
+        q = self.quat_pointing(90, 0)  # device +Z (out of the screen) then points DOWN-ish/sideways -> origin shifts
+        e.on_orientation(q)
+        self.assertNotAlmostEqual(e.state.hit_m[1], 0.0, places=3)
 
     def test_one_euro_filter_calms_jitter_but_follows_fast_motion(self):
         rng = np.random.default_rng(1)

@@ -47,9 +47,23 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--smoothing", type=float, default=0.35, help="aim smoothing 0-1 (1 = off, lower = steadier but laggier)")
     p.add_argument(
-        "--auto-yaw",
+        "--no-auto-yaw",
         action="store_true",
-        help="derive the heading calibration from the marker (whenever it is visible) instead of 'point at the centre + c'",
+        help="do NOT take the heading from the marker (old behaviour: only 'point at the centre + c' sets it). "
+        "By default the marker is the compass: whenever it is visible the heading is derived from it.",
+    )
+    p.add_argument(
+        "--frame-offset-ms",
+        type=float,
+        default=0.0,
+        help="shift the IMU lookup for each video frame by this many ms (camera timestamps usually run 20-80 ms 'early' or 'late' "
+        "against the sensor clock; if the position / heading wobbles while you rotate the phone, try +-40)",
+    )
+    p.add_argument(
+        "--aim-offset",
+        default=None,
+        help="x,y,z metres of the point you aim from relative to the back camera, in PHONE axes (x right, y up the screen, "
+        "z out of the screen). e.g. 0,0.06,0 if the camera is 6 cm below the top edge. Default: the ray starts at the camera.",
     )
     return p.parse_args()
 
@@ -101,14 +115,23 @@ def draw_aim_pad(engine: AimEngine, mouse: MouseDriver, size=(640, 360)) -> np.n
     age = f", {st.position_age_s:.0f}s old" if st.position_age_s is not None else ""
     put_text(
         pad,
-        f"distance to screen {st.distance_screen_m:.2f} m (centre {st.distance_centre_m:.2f} m){age}   yaw {st.yaw_offset_deg:+.1f} deg",
+        f"distance to screen {st.distance_screen_m:.2f} m (centre {st.distance_centre_m:.2f} m){age}",
         (10, 64),
         0.5,
         (120, 255, 255),
     )
+    if st.yaw_age_s is None:
+        head, hcol = "heading: NOT LOCKED (show the marker to the camera)", (100, 100, 255)
+    elif st.yaw_age_s < 2.0:
+        head, hcol = f"heading: locked on marker, offset {st.yaw_offset_deg:+.1f} deg", (80, 220, 80)
+    else:
+        head, hcol = f"heading: marker not seen for {st.yaw_age_s:.0f}s (IMU holds it), offset {st.yaw_offset_deg:+.1f} deg", (80, 200, 255)
+    put_text(pad, head, (10, 86), 0.5, hcol)
+    if st.trim_deg != (0.0, 0.0):
+        put_text(pad, f"re-centre trim: yaw {st.trim_deg[0]:+.1f}  pitch {st.trim_deg[1]:+.1f} deg", (10, 108), 0.45, (180, 180, 180))
     put_text(
         pad,
-        f"mouse: {'ON' if mouse.enabled else 'off'}   [m] toggle  [c] calibrate",
+        f"mouse: {'ON' if mouse.enabled else 'off'}   [m] toggle  [c] re-centre (optional)  [x] clear trim",
         (10, 42),
         0.5,
         (80, 220, 80) if mouse.enabled else (180, 180, 180),
@@ -134,6 +157,8 @@ def main() -> None:
     if args.screen_px:
         state.overrides["px_w"], state.overrides["px_h"] = detect_screen_px(args.screen_px)
     engine = AimEngine(screen, default_position=pos, smoothing=args.smoothing)
+    if args.aim_offset:
+        engine.aim_origin_dev = np.array([float(v) for v in args.aim_offset.split(",")])
     mouse = MouseDriver(px_w, px_h, enabled=args.mouse)
     mouse.start()
     engine.mouse = mouse
@@ -186,7 +211,9 @@ def main() -> None:
             seen_config = state.config_version
             if state.marker_spec is not None and state.marker_pos_h is not None:
                 vision.configure(state.marker_spec, state.marker_pos_h)
-            vision.prior_position_h = engine.default_position  # tells the tracker where the user is expected to stand
+            # last-resort hint for the labelling choice: the user stands near the marker (NOT at the default distance)
+            mp = state.marker_pos_h or (0.0, float(engine.default_position[1]), 0.0)
+            vision.prior_position_h = np.array([mp[0], mp[1], float(engine.default_position[2])])
         if seen_profile != state.profile_version:  # camera changed / profile saved -> hand intrinsics to the tracker
             seen_profile = state.profile_version
             cam = state.camera or {}
@@ -197,8 +224,8 @@ def main() -> None:
             img = cv2.imdecode(np.frombuffer(raw.jpeg, np.uint8), cv2.IMREAD_COLOR)
             if img is not None:
                 # orientation exactly at the instant this frame was captured (phone clock -> phone clock)
-                q_frame = state.sensors.orientation_at(raw.t_phone_ms)
-                res = vision.process(img, q_frame, raw.screen_angle)
+                q_frame = state.sensors.orientation_at(raw.t_phone_ms + args.frame_offset_ms)
+                res = vision.process(img, q_frame, raw.screen_angle, yaw_ref=engine.yaw_reference())
                 last_info = res.info
                 if res.phone_position is not None:
                     engine.set_phone_position(res.phone_position)
@@ -211,8 +238,8 @@ def main() -> None:
                         2,
                     )
                     # heading from the marker: only trust it when gravity (IMU) and the marker agree on "up"
-                    if args.auto_yaw and res.yaw_offset_rad is not None and (res.tilt_residual_deg or 0.0) < 12.0:
-                        engine.set_vision_yaw(res.yaw_offset_rad)
+                    if not args.no_auto_yaw and res.yaw_offset_rad is not None and (res.tilt_residual_deg or 0.0) < 10.0:
+                        engine.set_vision_yaw(res.yaw_offset_rad, tilt_deg=res.tilt_residual_deg or 0.0)
                 last_img = res.annotated
 
                 off = state.sensors.clock_offset_ms()
@@ -264,6 +291,8 @@ def main() -> None:
             break
         elif key == ord("c"):
             engine.calibrate()
+        elif key == ord("x"):
+            engine.clear_trim()
         elif key == ord("m"):
             mouse.enabled = not mouse.enabled
             print(f"[mouse] {'enabled' if mouse.enabled else 'disabled'}")

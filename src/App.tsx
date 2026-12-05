@@ -72,7 +72,7 @@ export default function App() {
 
   // settings
   const [server, setServer] = useState(defaultServer);
-  const [source, setSource] = useState<SensorSource>("abs");
+  const [source, setSource] = useState<SensorSource>("rel");
   const [hz, setHz] = useState(60);
   const [motion, setMotion] = useState(true);
   const [sendVideo, setSendVideo] = useState(true);
@@ -274,8 +274,8 @@ export default function App() {
           <div className="grid grid-cols-2 gap-3">
             <Field label="Orientation source">
               <select className={inputCls} value={source} onChange={(e) => setSource(e.target.value as SensorSource)}>
-                <option value="abs">Absolute (gyro+mag)</option>
-                <option value="rel">Relative (gyro only)</option>
+                <option value="abs">Absolute (gyro+compass)</option>
+                <option value="rel">Relative (gyro, no compass) ★</option>
                 <option value="dev">DeviceOrientation</option>
               </select>
             </Field>
@@ -365,7 +365,8 @@ export default function App() {
 
           <p className="text-center text-[11px] leading-relaxed text-zinc-600">
             Sensor data and video use two separate connections, and every sample carries the phone's own capture timestamp,
-            so video lag never delays your aim.
+            so video lag never delays your aim. No calibration needed: the marker gives your position and the compass
+            heading whenever the camera sees it. ★ Relative needs no magnetometer - indoors the compass is the weak link.
           </p>
         </section>
       )}
@@ -407,7 +408,7 @@ export default function App() {
               }}
               className="rounded-2xl bg-zinc-800 py-4 text-sm font-semibold ring-1 ring-zinc-700 active:bg-zinc-700"
             >
-              ◎ Calibrate (aim at centre)
+              ◎ Re-centre (optional)
             </button>
             <button
               onClick={() => setShowPreview((p) => !p)}

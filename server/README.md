@@ -68,7 +68,8 @@ still work as one-off overrides of the selected screen.
 ### Keys in the OpenCV window
 | key | action |
 |-----|--------|
-| `c` | calibrate – hold the phone pointing at the exact centre of the screen first (or tap **Calibrate** on the phone) |
+| `c` | optional re-centre – hold the phone pointing at the exact centre of the screen first (or tap **Re-centre** on the phone). With the marker locked this only trims how you hold the phone; it re-sets the heading only if that is clearly wrong (> 30°) or the marker was never seen |
+| `x` | clear that trim |
 | `m` | toggle real mouse control (off by default; or start with `--mouse`) |
 | `q` / Esc | quit |
 
@@ -80,7 +81,10 @@ python main.py --screen-w-m 1.2 --screen-h-m 0.68      # physical size of your s
 python main.py --phone-pos 0,-3,-0.3                   # fallback standing position until vision works
 python main.py --screen-px 2560x1440                   # override auto-detected resolution
 python main.py --smoothing 0.2                         # steadier cursor (1 = off)
-python main.py --auto-yaw --mouse                      # heading from the marker, start with the mouse on
+python main.py --mouse                                 # start with the mouse on (heading comes from the marker by default)
+python main.py --no-auto-yaw                           # old behaviour: heading only from the re-centre button
+python main.py --aim-offset 0,0.06,0                   # aim point relative to the back camera (phone axes, metres)
+python main.py --frame-offset-ms 40                    # shift IMU<->video sync if position wobbles while you rotate
 python main.py --no-gui                                # headless
 ```
 
@@ -125,13 +129,20 @@ The phone's aim axis is the device **−Z** (out of the back, same as the camera
 **Finding the distance - `VisionTracker`** (floor marker of known size at a known place)
 1. ArUco (or chessboard, `findChessboardCornersSB`) corners in the frame, sub-pixel refined.
 2. `cv2.solvePnPGeneric` with IPPE (planar target -> two candidate poses). The wrong one of the pair is rejected by
-   reprojection error **and** by gravity: the IMU orientation at the capture instant (`orientation_at(frame.t)`) must agree
-   with "marker up = world up". A symmetric chessboard (7x7 corners looks identical turned by 90 deg) produces several
-   labellings; the one nearest the last / expected standing position wins - an ArUco marker has no such ambiguity.
+   reprojection error **and** by gravity (weight 1 px/deg): the IMU orientation at the capture instant
+   (`orientation_at(frame.t)`) must agree with "marker up = world up". A frame whose pose disagrees with gravity by
+   more than 20 deg is dropped.
+   A symmetric chessboard (7x7 corners looks identical turned by 90 deg, any board by 180 deg) produces several equally
+   good labellings that differ only by a rotation about the board centre. They are told apart by the **heading** they imply:
+   (a) the engine's locked heading offset (continuity, kept alive by the IMU) if known, else (b) "the phone's top edge points
+   from where it stands towards the screen", else (c) nearest to the last position. (The old rule "nearest to the default
+   position" was a coin flip whenever the board was nearer the screen than the default standing distance, and then stayed
+   wrong - that was the random glitching of the distance readout.)
 3. Invert the pose -> camera in the marker frame -> `MARKER_POSITION_H` / `rotation_deg` -> **phone position in the H-frame**.
    `distance to screen = -y`, `distance to marker = |p - marker|` (both drawn on the video and the aim pad).
-4. Gates: marker too small (<18 px), reprojection error too big, and "teleport" rejection (a fix >1 m from the last one
-   must be seen 5 frames in a row). Accepted fixes are low-passed in `AimEngine.set_phone_position`.
+4. Gates: marker too small (<18 px), reprojection error too big, gravity mismatch, and "teleport" rejection (a step longer
+   than 0.35 m + 2.5 m/s x dt is only believed after 5 frames that agree with *each other*). Accepted fixes are low-passed
+   in `AimEngine.set_phone_position`.
 
 Accuracy needs the lens intrinsics (**Calibrate camera** tab). Without them a guessed focal length is used and the overlay says
 `[K guessed]` - distances are then off by up to ~15 %. With real intrinsics the offline tests recover the position within ~1 cm.
@@ -140,9 +151,15 @@ Accuracy needs the lens intrinsics (**Calibrate camera** tab). Without them a gu
 `position (vision) + direction (IMU, every sample)` -> ray along the phone's +Y -> intersect the screen plane `Y = 0` -> metres -> pixels.
 * **1-euro filter** instead of a fixed EMA: no jitter while holding still, no lag while sweeping (`--smoothing` tunes it).
 * The last vision fix is kept while the marker is out of view (`position_age_s` shows how old it is).
-* Heading calibration: `c` / **Calibrate** (point at the screen centre), **or** `--auto-yaw`: the camera pose from the marker
-  gives the world heading directly (`VisionResult.yaw_offset_rad`), which also cancels gyro drift of the *Relative* source.
-  It is only applied while the marker's "up" and the IMU's gravity agree within 12 deg.
+* **Heading comes from the marker - no calibration needed.** Each frame the marker pose gives the phone's heading in the screen frame;
+  compared with the IMU (least-squares over the three device axes) it yields the ENU->screen offset. First sample snaps, later ones
+  are blended (8 %, less when gravity and marker disagree), lone outliers are ignored, and when the marker is out of view the
+  IMU carries the heading. So walking around / a disturbed compass / gyro drift are corrected whenever the marker is visible.
+  A heading stored in the camera profile is only a starting guess.
+* **Re-centre (optional, `c`)**: removes the small bias of how *you* hold the phone (yaw + pitch trim, not stored). If the error is
+  big (> 30 deg) or the marker was never seen, it re-sets the heading instead (the old behaviour).
+* `--aim-offset x,y,z`: the ray starts at the camera by default; give the offset of the point you really aim from (phone axes)
+  to model the lever arm when you tilt the phone.
 
 **Mouse - `MouseDriver`**
 120 Hz thread, cursor clamped to the target display (+ `origin_px` for second monitors). FIRE = button down/up. The button is
@@ -152,6 +169,8 @@ released when you toggle mouse control off (`m`), quit, or the phone disconnects
 ### Tests (no phone / screen needed)
 ```bash
 cd server && python -m unittest discover -s tests -v
+python tests/stress_sim.py new     # walking user above the real 7x7 board, pixel + IMU noise: how often is the fix wrong?
+python tests/aim_e2e_sim.py        # position + vision heading + IMU -> aim point vs the true ray (no manual calibrate)
 ```
 Renders a marker as a camera at a known pose sees it and checks position, distance, heading-from-IMU, wrong-id rejection,
 teleport rejection, aim geometry, the 1-euro filter and the mouse driver (with a fake `pyautogui`).
@@ -160,9 +179,9 @@ Assumptions: back camera of a phone held in portrait (the browser delivers uprig
 The gravity/heading checks are skipped for landscape streams (`screen_angle != 0`); position still works.
 
 ## Tips
-* **Orientation source** on the phone: *Absolute* uses the magnetometer (stable heading, but indoors it can drift near
-  metal/monitors); *Relative* is gyro-only (smooth, drifts slowly – re-calibrate with the button). Try both.
-  Because the aim is calibrated once against the screen, *Relative* is often the better choice for pointing.
+* **Orientation source** on the phone: *Relative* (gyro + accelerometer, **no magnetometer**) is the default and the right
+  choice now: the marker supplies the heading, and indoors the compass is disturbed by monitors / speakers / rebar and
+  changes from place to place. *Absolute* still works (the marker corrects its offset), it just gains nothing.
 * Lower the resolution / JPEG quality if the lag readout grows; 640×480 @ 60 % is enough for a floor marker nearby.
 * Sensor rate shown on the phone should match the chosen Hz; if it is far lower, Chrome is throttling –
   keep the screen on and the tab in the foreground (the app requests a wake lock).
