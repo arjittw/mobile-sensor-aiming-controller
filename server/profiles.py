@@ -7,6 +7,8 @@ Profile fields:
     name, key, zoom, width, height   - which camera / mode this belongs to
     yaw_offset_deg                   - aim calibration (the `c` key / Calibrate button), None = never calibrated
     camera_matrix, dist_coeffs       - lens intrinsics for solvePnP (None until you calibrate them)
+    calibration                      - how they were made: date, rms (px), rating, views, image_size, board
+                                       (written by calibration.py; the "Calibrate" screen of the phone app)
 """
 from __future__ import annotations
 
@@ -15,6 +17,8 @@ import re
 import threading
 from pathlib import Path
 from typing import Optional
+
+import numpy as np
 
 
 def camera_key(name: str, zoom: float = 1.0) -> str:
@@ -53,3 +57,25 @@ class CameraProfiles:
 
     def list_keys(self) -> list[str]:
         return sorted(p.stem for p in self.folder.glob("*.json"))
+
+
+def intrinsics_for(profile: Optional[dict], width: int, height: int) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """(camera_matrix, dist_coeffs) of a profile for a stream of width x height, or (None, None).
+
+    Intrinsics belong to the resolution they were calibrated at. If the stream has the same aspect ratio but a
+    different size (e.g. 640x480 vs 1280x960) the matrix is scaled; a different aspect ratio (crop) is refused.
+    """
+    if not profile or not profile.get("camera_matrix"):
+        return None, None
+    K = np.array(profile["camera_matrix"], dtype=float)
+    d = np.array(profile["dist_coeffs"], dtype=float) if profile.get("dist_coeffs") else None
+    cw, ch = ((profile.get("calibration") or {}).get("image_size")) or (profile.get("width"), profile.get("height"))
+    if not (cw and ch and width and height) or (cw, ch) == (width, height):
+        return K, d
+    if abs(cw / ch - width / height) > 0.02:
+        print(f"[camera] profile was calibrated at {cw}x{ch}, stream is {width}x{height} (different aspect) - intrinsics ignored")
+        return None, None
+    s = width / cw
+    K[0] *= s
+    K[1] *= s
+    return K, d

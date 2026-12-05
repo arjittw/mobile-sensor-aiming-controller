@@ -79,6 +79,8 @@ class SharedState:
         self.config_version = 0  # bumped whenever screen/marker change (GUI thread polls this)
         self.overrides: dict = {}  # command-line overrides: width_m, height_m, px_w, px_h, default_position
         self.detect_px: Callable[[], tuple[int, int]] = lambda: (1920, 1080)
+        # --- chessboard intrinsics calibration (calibration.py), fed with every incoming video frame
+        self.calibrator = None  # type: ignore[assignment]  # calibration.Calibrator
 
     def active_ids(self) -> dict:
         return {
@@ -159,6 +161,9 @@ class SharedState:
             self._latest_frame = f
             self.frames_received += 1
         self.frame_event.set()
+        cal = self.calibrator
+        if cal is not None and cal.wants_frames:
+            cal.offer(f)
 
     def take_frame(self) -> Optional[RawFrame]:
         with self._frame_lock:

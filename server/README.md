@@ -83,6 +83,24 @@ python main.py --smoothing 0.2                         # more smoothing (1 = off
 python main.py --no-gui                                # headless
 ```
 
+## Camera calibration (intrinsics) - "Calibrate camera" tab
+`solvePnP` needs the lens intrinsics of the camera you stream with. The phone app has a **Calibrate camera** tab for that:
+
+1. Pick the **chessboard** (any `type: "chessboard"` file in `configs/markers/` - inner corners + square size come from it),
+   scan and pick the **camera** (and 0.5x zoom if you use the ultra-wide) and the **resolution** you will stream at.
+   The screen shows which file that camera uses: `server/calibration/<camera-key>.json` (key = camera name + zoom) and
+   whether it already holds a calibration.
+2. Tap **Start calibration** and hover the phone over the board, moving slowly and tilting it. The PC (OpenCV) takes the photos by itself:
+   a frame is only kept if the whole board is found, it is big enough, well exposed, **sharp** (edge sharpness relative to the recent best frames),
+   **steady** (corners barely moved between frames) and **different** from every earlier shot. Everything else is skipped (counted on screen).
+   Live hints say where to move the board / when to tilt more.
+3. After ~30 shots (or **Finish now**, min. 12) `cv2.calibrateCamera` runs, views with outlier reprojection error are dropped and the model is re-fitted,
+   and `camera_matrix`, `dist_coeffs` and a `calibration` block (rms, views, image size, date, board) are written into **that camera's** profile file.
+   Poor results (RMS too high / implausible focal length) are *not* saved. The running aim loop picks up the new intrinsics immediately.
+
+Intrinsics belong to a resolution: they are rescaled automatically for the same aspect ratio, ignored for another one (re-calibrate then).
+Code: `server/calibration.py` (all thresholds in `Tuning`), API `GET /api/calibration/status`, `POST .../start|finish|cancel`, UI `src/components/CalibrationScreen.tsx`.
+
 ## Protocol
 
 **`/ws/sensors`** (text JSON, phone → PC). `t` = phone epoch ms (float).

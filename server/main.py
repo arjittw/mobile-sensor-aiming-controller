@@ -19,7 +19,8 @@ import numpy as np
 from certs import ensure_cert, lan_ips
 from config_store import ConfigStore
 from net import start_server_thread
-from profiles import CameraProfiles
+from calibration import Calibrator
+from profiles import CameraProfiles, intrinsics_for
 from pipeline import AimEngine, MouseDriver, ScreenConfig, SharedState, VisionTracker
 from sensor_buffer import quat_to_matrix
 
@@ -126,6 +127,7 @@ def main() -> None:
     state.engine = engine
     state.profiles = CameraProfiles(HERE / "calibration")
     engine.on_calibrated = state.save_yaw
+    state.calibrator = Calibrator(state)  # chessboard intrinsics calibration, driven from the phone's Calibrate screen
     vision = VisionTracker()
     try:
         state.apply_setup(args.screen, args.marker, persist=bool(args.screen or args.marker))
@@ -175,8 +177,8 @@ def main() -> None:
                 vision.configure(state.marker_spec, state.marker_pos_h)
         if seen_profile != state.profile_version:  # camera changed / profile saved -> hand intrinsics to the tracker
             seen_profile = state.profile_version
-            cm = (state.profile or {}).get("camera_matrix")
-            vision.CAMERA_MATRIX = np.array(cm, dtype=float) if cm else None
+            cam = state.camera or {}
+            vision.CAMERA_MATRIX, vision.DIST_COEFFS = intrinsics_for(state.profile, int(cam.get("w") or 0), int(cam.get("h") or 0))
         state.frame_event.wait(0.01)
         raw = state.take_frame()
         if raw is not None:

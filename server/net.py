@@ -5,6 +5,12 @@
   WS   /ws/video      binary: [u32 header_len][header json][jpeg]               (heavy path)
   GET  /api/configs         screen + marker configs from server/configs/ and the active selection
   POST /api/configs/active  {"screen": id, "marker": id}  -> activate (and remember) a setup
+  GET  /api/calibration/status          live state of the chessboard calibration (poll ~6x/s)
+  POST /api/calibration/start           {"board": <chessboard marker id>, "target": 30}
+  POST /api/calibration/finish          stop collecting and calibrate with what we have
+  POST /api/calibration/cancel          close the session (also used to dismiss a finished one)
+  GET  /api/calibration/profiles        every camera profile file that already has intrinsics
+  GET  /api/calibration/shot/{i}.jpg    thumbnail of accepted shot i
 
 Sensors and video are DIFFERENT TCP connections handled by independent coroutines, so a slow
 video frame can't sit in front of an orientation sample. The video handler only does a memcpy
@@ -21,6 +27,7 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
+from calibration import summarize_profile
 from pipeline import RawFrame, SharedState
 
 
@@ -118,6 +125,59 @@ def build_app(state: SharedState, dist_dir: Path) -> web.Application:
             return web.json_response({"error": str(e)}, status=400)
         return web.json_response({"active": state.active_ids()})
 
+    # ---- chessboard intrinsics calibration (calibration.py)
+    def _cal():
+        if state.calibrator is None:
+            raise web.HTTPServiceUnavailable(text="calibration not available")
+        return state.calibrator
+
+    async def api_cal_status(_: web.Request) -> web.Response:
+        return web.json_response(_cal().status())
+
+    async def api_cal_start(request: web.Request) -> web.Response:
+        cal = _cal()
+        try:
+            body = await request.json() if request.can_read_body else {}
+            if state.configs is None:
+                raise ValueError("config store not available")
+            if not state.video_connected:
+                raise ValueError("The phone's video is not connected yet - start the camera first.")
+            cal.start(state.configs.load_marker(body.get("board")), body.get("target"))
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=400)
+        return web.json_response(cal.status())
+
+    async def api_cal_finish(_: web.Request) -> web.Response:
+        try:
+            _cal().finish()
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=400)
+        return web.json_response({"ok": True})
+
+    async def api_cal_cancel(_: web.Request) -> web.Response:
+        _cal().cancel()
+        return web.json_response({"ok": True})
+
+    async def api_cal_profiles(_: web.Request) -> web.Response:
+        out = []
+        if state.profiles is not None:
+            for key in state.profiles.list_keys():
+                summ = summarize_profile(state.profiles.load(key))
+                if summ:
+                    summ["key"] = key
+                    out.append(summ)
+        return web.json_response({"profiles": out})
+
+    async def api_cal_shot(request: web.Request) -> web.Response:
+        try:
+            i = int(request.match_info["i"])
+        except ValueError:
+            raise web.HTTPNotFound()
+        jpg = _cal().thumb(i)
+        if not jpg:
+            raise web.HTTPNotFound()
+        return web.Response(body=jpg, content_type="image/jpeg")
+
     @web.middleware
     async def no_cache(request: web.Request, handler):
         resp = await handler(request)
@@ -138,6 +198,12 @@ def build_app(state: SharedState, dist_dir: Path) -> web.Application:
     app.router.add_get("/ws/video", ws_video)
     app.router.add_get("/api/configs", api_configs)
     app.router.add_post("/api/configs/active", api_set_active)
+    app.router.add_get("/api/calibration/status", api_cal_status)
+    app.router.add_post("/api/calibration/start", api_cal_start)
+    app.router.add_post("/api/calibration/finish", api_cal_finish)
+    app.router.add_post("/api/calibration/cancel", api_cal_cancel)
+    app.router.add_get("/api/calibration/profiles", api_cal_profiles)
+    app.router.add_get(r"/api/calibration/shot/{i:\d+}.jpg", api_cal_shot)
     app.router.add_get("/", index)
     if dist_dir.exists():
         app.router.add_static("/", dist_dir, show_index=False)

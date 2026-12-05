@@ -1,8 +1,8 @@
 {
-  "name": "Chessboard 9x6 (25 mm)",
+  "name": "Chessboard 8x8 (4.25 cm^2)",
   "type": "chessboard",
-  "inner_corners": [9, 6],
-  "square_size_m": 0.025,
+  "inner_corners": [7, 7],
+  "square_size_m": 0.0425,
   "distance_from_screen_m": 2.0,
   "offset_right_m": 0.0,
   "height_above_floor_m": 0.0,

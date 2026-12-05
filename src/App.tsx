@@ -1,14 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import PhoneModel from "./components/PhoneModel";
 import SetupPicker from "./components/SetupPicker";
+import CalibrationScreen from "./components/CalibrationScreen";
 import { SensorStreamer, type Quat, type SensorSource, type SensorStats } from "./lib/sensors";
-import { VideoStreamer, emptyVideoStats, listCameras, type CameraInfo, type VideoStats } from "./lib/video";
-
-const RESOLUTIONS = [
-  { label: "640 × 480", w: 640, h: 480 },
-  { label: "1280 × 720", w: 1280, h: 720 },
-  { label: "1920 × 1080", w: 1920, h: 1080 },
-];
+import { RESOLUTIONS, VideoStreamer, emptyVideoStats, listCameras, type CameraInfo, type VideoStats } from "./lib/video";
 
 function defaultServer() {
   if (typeof location !== "undefined" && location.host && location.protocol === "https:") return location.host;
@@ -69,6 +64,8 @@ export default function App() {
   const videoEl = useRef<HTMLVideoElement>(null);
   const wakeLock = useRef<any>(null);
 
+  const [tab, setTab] = useState<"aim" | "calibrate">("aim");
+  const [calActive, setCalActive] = useState(false); // a calibration session owns the camera
   const [running, setRunning] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -200,8 +197,16 @@ export default function App() {
           <p className="text-[11px] text-zinc-500">Phone → PC orientation + camera streamer</p>
         </div>
         <div className="flex items-center gap-2 rounded-full bg-zinc-900 px-3 py-1.5 text-xs ring-1 ring-zinc-800">
-          <Dot state={overall} />
-          {overall === "open" ? "Streaming" : overall === "idle" ? "Idle" : overall === "connecting" ? "Connecting…" : "No link"}
+          <Dot state={calActive ? "connecting" : overall} />
+          {calActive
+            ? "Calibrating"
+            : overall === "open"
+              ? "Streaming"
+              : overall === "idle"
+                ? "Idle"
+                : overall === "connecting"
+                  ? "Connecting…"
+                  : "No link"}
         </div>
       </header>
 
@@ -216,6 +221,22 @@ export default function App() {
         <div className="mb-3 rounded-xl bg-rose-500/10 p-3 text-xs text-rose-200 ring-1 ring-rose-500/30">{error}</div>
       )}
 
+      {!running && (
+        <div className="mb-3 grid grid-cols-2 gap-1 rounded-xl bg-zinc-900 p-1 ring-1 ring-zinc-800">
+          {(["aim", "calibrate"] as const).map((t) => (
+            <button
+              key={t}
+              type="button"
+              disabled={calActive && t !== tab}
+              onClick={() => setTab(t)}
+              className={`rounded-lg py-2 text-sm font-semibold transition disabled:opacity-40 ${tab === t ? "bg-zinc-100 text-zinc-900" : "text-zinc-400 active:bg-zinc-800"}`}
+            >
+              {t === "aim" ? "Aim" : "Calibrate camera"}
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* camera preview (always mounted so the stream can attach) */}
       <div className={`${running && sendVideo && showPreview ? "block" : "hidden"} relative mb-3 overflow-hidden rounded-2xl bg-black ring-1 ring-zinc-800`}>
         <video ref={videoEl} className="aspect-[4/3] w-full object-cover" playsInline muted />
@@ -224,7 +245,25 @@ export default function App() {
         </div>
       </div>
 
-      {!running && (
+      {!running && tab === "calibrate" && (
+        <CalibrationScreen
+          server={server}
+          setServer={setServer}
+          cams={cams}
+          camId={camId}
+          setCamId={setCamId}
+          zoom={zoom}
+          setZoom={setZoom}
+          resIdx={resIdx}
+          setResIdx={setResIdx}
+          scanning={scanning}
+          scanCameras={scanCameras}
+          onActiveChange={setCalActive}
+          secure={secure}
+        />
+      )}
+
+      {!running && tab === "aim" && (
         <section className="space-y-3">
           <Field label="PC server (host:port)" hint="Shown in the Python console. The phone must be on the same Wi-Fi.">
             <input className={inputCls} value={server} onChange={(e) => setServer(e.target.value)} inputMode="url" autoCapitalize="none" spellCheck={false} />

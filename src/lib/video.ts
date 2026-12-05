@@ -1,6 +1,12 @@
 import workerSource from "./videoWorker.js?raw";
 import { nowEpochMs, toEpochMs } from "./clock";
 
+export const RESOLUTIONS = [
+  { label: "640 × 480", w: 640, h: 480 },
+  { label: "1280 × 720", w: 1280, h: 720 },
+  { label: "1920 × 1080", w: 1920, h: 1080 },
+];
+
 export interface VideoOptions {
   facing: "environment" | "user";
   deviceId?: string; // exact camera (overrides facing) - e.g. the 0.5x ultra-wide
