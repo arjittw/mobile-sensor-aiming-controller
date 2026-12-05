@@ -16,7 +16,8 @@ World frame used for all geometry (metres), "H-frame":
 
 Phone orientation from the sensor is device->earth (ENU: x East, y North, z Up). We assume the
 screen is vertical and treat ENU as H-frame rotated about Z by `yaw_offset` (found by calibration).
-The phone points along its own -Z axis (out of the back, where the camera is).
+The phone points along its own +Y axis (the TOP EDGE, like a remote / laser pointer), so the back camera
+(-Z) looks DOWN at the floor while aiming.
 
 >>> Places you will want to edit are marked with  TODO.
 """
@@ -31,6 +32,9 @@ import cv2
 import numpy as np
 
 from sensor_buffer import SensorBuffer, quat_to_matrix
+
+# Device-frame axis the user aims with: +Y = top edge of the phone. (Camera looks along -Z = floor.)
+AIM_AXIS = np.array([0.0, 1.0, 0.0])
 
 
 # --------------------------------------------------------------------------- shared data
@@ -210,7 +214,7 @@ class AimEngine:
             if self._latest_q is None:
                 return
             pos = self._current_position()
-            d = quat_to_matrix(self._latest_q) @ np.array([0.0, 0.0, -1.0])
+            d = quat_to_matrix(self._latest_q) @ AIM_AXIS
             want = np.arctan2(-pos[1], -pos[0])  # heading (atan2(y,x)) from phone to screen centre
             have = np.arctan2(d[1], d[0])
             self.yaw_offset = float(want - have)
@@ -223,7 +227,7 @@ class AimEngine:
         return self._pos if self._pos is not None else self._default_pos
 
     def _ray_to_screen(self, q: np.ndarray, pos: np.ndarray) -> Optional[tuple[float, float]]:
-        d = quat_to_matrix(q) @ np.array([0.0, 0.0, -1.0])  # pointing direction in ENU
+        d = quat_to_matrix(q) @ AIM_AXIS  # pointing direction in ENU
         c, s = np.cos(self.yaw_offset), np.sin(self.yaw_offset)
         d = np.array([c * d[0] - s * d[1], s * d[0] + c * d[1], d[2]])  # ENU -> H-frame
         if d[1] <= 1e-3:  # pointing away from / parallel to the screen

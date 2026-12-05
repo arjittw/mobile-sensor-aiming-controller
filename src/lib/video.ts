@@ -3,6 +3,8 @@ import { nowEpochMs, toEpochMs } from "./clock";
 
 export interface VideoOptions {
   facing: "environment" | "user";
+  deviceId?: string; // exact camera (overrides facing) - e.g. the 0.5x ultra-wide
+  zoom?: number; // 0.5 on phones that expose the ultra-wide as zoom
   width: number;
   height: number;
   fps: number;
@@ -18,6 +20,41 @@ export interface VideoStats {
   state: "idle" | "connecting" | "open" | "closed" | "error";
   width: number;
   height: number;
+}
+
+export interface CameraInfo {
+  deviceId: string;
+  label: string;
+  facing: string; // "environment" | "user" | "?"
+  zoomMin?: number;
+  zoomMax?: number;
+}
+
+/** Ask for permission once, then list every camera (with facing + zoom range when the browser reports it). */
+export async function listCameras(): Promise<CameraInfo[]> {
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error("Camera needs HTTPS.");
+  const tmp = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+  tmp.getTracks().forEach((t) => t.stop());
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput");
+  const out: CameraInfo[] = [];
+  for (const d of devs) {
+    const info: CameraInfo = { deviceId: d.deviceId, label: d.label || "camera", facing: "?" };
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: d.deviceId } }, audio: false });
+      const t = s.getVideoTracks()[0];
+      const caps: any = t.getCapabilities?.() ?? {};
+      info.facing = t.getSettings().facingMode ?? caps.facingMode?.[0] ?? "?";
+      if (caps.zoom) {
+        info.zoomMin = caps.zoom.min;
+        info.zoomMax = caps.zoom.max;
+      }
+      s.getTracks().forEach((x) => x.stop());
+    } catch {
+      /* camera busy / not openable - still list it */
+    }
+    out.push(info);
+  }
+  return out;
 }
 
 export const emptyVideoStats: VideoStats = {
@@ -49,12 +86,19 @@ export class VideoStreamer {
     this.stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: {
-        facingMode: { ideal: opts.facing },
+        ...(opts.deviceId ? { deviceId: { exact: opts.deviceId } } : { facingMode: { ideal: opts.facing } }),
         width: { ideal: opts.width },
         height: { ideal: opts.height },
         frameRate: { ideal: opts.fps, max: opts.fps },
       },
     });
+    if (opts.zoom) {
+      try {
+        await this.stream.getVideoTracks()[0].applyConstraints({ advanced: [{ zoom: opts.zoom } as any] });
+      } catch {
+        /* zoom not supported on this camera */
+      }
+    }
     videoEl.srcObject = this.stream;
     videoEl.muted = true;
     videoEl.playsInline = true;

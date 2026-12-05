@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import PhoneModel from "./components/PhoneModel";
 import { SensorStreamer, type Quat, type SensorSource, type SensorStats } from "./lib/sensors";
-import { VideoStreamer, emptyVideoStats, type VideoStats } from "./lib/video";
+import { VideoStreamer, emptyVideoStats, listCameras, type CameraInfo, type VideoStats } from "./lib/video";
 
 const RESOLUTIONS = [
   { label: "640 × 480", w: 640, h: 480 },
@@ -15,10 +15,10 @@ function defaultServer() {
 }
 
 function aimFromQuat([x, y, z, w]: Quat) {
-  // direction the back of the phone points at, in earth frame (E, N, U)
-  const dx = -2 * (x * z + y * w);
-  const dy = -2 * (y * z - x * w);
-  const dz = -(1 - 2 * (x * x + y * y));
+  // direction the TOP EDGE of the phone points at (device +Y), in earth frame (E, N, U)
+  const dx = 2 * (x * y - z * w);
+  const dy = 1 - 2 * (x * x + z * z);
+  const dz = 2 * (y * z + x * w);
   let heading = (Math.atan2(dx, dy) * 180) / Math.PI;
   if (heading < 0) heading += 360;
   const elev = (Math.asin(Math.max(-1, Math.min(1, dz))) * 180) / Math.PI;
@@ -79,6 +79,10 @@ export default function App() {
   const [motion, setMotion] = useState(true);
   const [sendVideo, setSendVideo] = useState(true);
   const [facing, setFacing] = useState<"environment" | "user">("environment");
+  const [cams, setCams] = useState<CameraInfo[]>([]);
+  const [camId, setCamId] = useState(""); // "" = just use facing
+  const [zoom, setZoom] = useState(1);
+  const [scanning, setScanning] = useState(false);
   const [resIdx, setResIdx] = useState(0);
   const [fps, setFps] = useState(30);
   const [quality, setQuality] = useState(0.6);
@@ -118,7 +122,7 @@ export default function App() {
         const r = RESOLUTIONS[resIdx];
         await video.current.start(
           `${base}/ws/video`,
-          { facing, width: r.w, height: r.h, fps, quality },
+          { facing, deviceId: camId || undefined, zoom: zoom !== 1 ? zoom : undefined, width: r.w, height: r.h, fps, quality },
           videoEl.current!
         );
       }
@@ -134,6 +138,23 @@ export default function App() {
       setBusy(false);
     }
   };
+
+  const scanCameras = async () => {
+    setError(null);
+    setScanning(true);
+    try {
+      const list = await listCameras();
+      setCams(list);
+      if (!list.some((c) => c.deviceId === camId)) setCamId("");
+    } catch (e: any) {
+      setError(e?.message ?? String(e));
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const selCam = cams.find((c) => c.deviceId === camId);
+  const zoomMin = selCam?.zoomMin ?? cams.filter((c) => c.facing !== "user").reduce<number | undefined>((m, c) => (c.zoomMin != null && (m == null || c.zoomMin < m) ? c.zoomMin : m), undefined);
 
   const stop = () => {
     sensors.current.stop();
@@ -262,6 +283,38 @@ export default function App() {
                 <Field label={`JPEG quality ${Math.round(quality * 100)}%`}>
                   <input type="range" min={0.2} max={0.95} step={0.05} value={quality} onChange={(e) => setQuality(+e.target.value)} className="mt-2 w-full accent-emerald-500" />
                 </Field>
+              </div>
+
+              <div className="space-y-2 border-t border-zinc-800 pt-3">
+                <button
+                  type="button"
+                  onClick={scanCameras}
+                  disabled={scanning || running}
+                  className="w-full rounded-lg bg-zinc-800 px-3 py-2 text-sm font-medium text-zinc-100 active:bg-zinc-700 disabled:opacity-50"
+                >
+                  {scanning ? "Scanning…" : cams.length ? `Rescan cameras (${cams.length} found)` : "Scan all cameras"}
+                </button>
+                {cams.length > 0 && (
+                  <Field label="Device" hint="Pick a specific lens. Overrides Back / Front above.">
+                    <select className={inputCls} value={camId} onChange={(e) => setCamId(e.target.value)}>
+                      <option value="">Auto (use Back / Front)</option>
+                      {cams.map((c) => (
+                        <option key={c.deviceId} value={c.deviceId}>
+                          {c.label} [{c.facing}]{c.zoomMin != null ? ` zoom ${c.zoomMin}–${c.zoomMax}x` : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                )}
+                {zoomMin != null && zoomMin < 1 && (
+                  <div className="flex gap-2">
+                    <button type="button" onClick={() => setZoom(zoomMin)} className={`flex-1 rounded-lg px-3 py-2 text-sm ring-1 ${zoom < 1 ? "bg-emerald-500 text-emerald-950 ring-emerald-500" : "bg-zinc-900 ring-zinc-800"}`}>{zoomMin}x wide</button>
+                    <button type="button" onClick={() => setZoom(1)} className={`flex-1 rounded-lg px-3 py-2 text-sm ring-1 ${zoom === 1 ? "bg-emerald-500 text-emerald-950 ring-emerald-500" : "bg-zinc-900 ring-zinc-800"}`}>1x normal</button>
+                  </div>
+                )}
+                {cams.length > 0 && zoomMin == null && (
+                  <p className="text-[11px] text-zinc-600">No camera reports a zoom below 1x. If the ultra-wide is not in the device list, Chrome is not exposing it on this phone.</p>
+                )}
               </div>
             </div>
           )}
