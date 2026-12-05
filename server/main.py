@@ -45,7 +45,12 @@ def parse_args() -> argparse.Namespace:
         help="override the screen config: fallback phone position x,y,z in metres relative to the screen centre "
         "(x right, y away from screen is NEGATIVE, z up) - used until vision provides one",
     )
-    p.add_argument("--smoothing", type=float, default=0.35, help="aim EMA factor 0-1 (1 = off)")
+    p.add_argument("--smoothing", type=float, default=0.35, help="aim smoothing 0-1 (1 = off, lower = steadier but laggier)")
+    p.add_argument(
+        "--auto-yaw",
+        action="store_true",
+        help="derive the heading calibration from the marker (whenever it is visible) instead of 'point at the centre + c'",
+    )
     return p.parse_args()
 
 
@@ -92,6 +97,14 @@ def draw_aim_pad(engine: AimEngine, mouse: MouseDriver, size=(640, 360)) -> np.n
         f"phone pos {p[0]:+.2f} {p[1]:+.2f} {p[2]:+.2f} m ({'fallback' if st.position_is_default else 'vision'})",
         (10, 20),
         0.5,
+    )
+    age = f", {st.position_age_s:.0f}s old" if st.position_age_s is not None else ""
+    put_text(
+        pad,
+        f"distance to screen {st.distance_screen_m:.2f} m (centre {st.distance_centre_m:.2f} m){age}   yaw {st.yaw_offset_deg:+.1f} deg",
+        (10, 64),
+        0.5,
+        (120, 255, 255),
     )
     put_text(
         pad,
@@ -148,15 +161,12 @@ def main() -> None:
     print(f" Marker: {state.marker_spec.name if state.marker_spec else 'none'}   (pick another in the phone app)")
     print("=" * 62 + "\n")
 
-    if args.no_gui:
-        try:
-            while True:
-                time.sleep(1)
-        except KeyboardInterrupt:
-            return
-
-    cv2.namedWindow("AimLink video", cv2.WINDOW_NORMAL)
-    cv2.namedWindow("AimLink aim", cv2.WINDOW_AUTOSIZE)
+    gui = not args.no_gui
+    if gui:
+        cv2.namedWindow("AimLink video", cv2.WINDOW_NORMAL)
+        cv2.namedWindow("AimLink aim", cv2.WINDOW_AUTOSIZE)
+    else:
+        print("[main] headless: vision + aiming run, no windows. Ctrl+C quits" + ("; mouse control is ON" if mouse.enabled else " (add --mouse to move the cursor)"))
 
     waiting = np.full((480, 640, 3), 20, np.uint8)
     put_text(waiting, "Waiting for phone video...", (150, 230), 0.8)
@@ -170,11 +180,13 @@ def main() -> None:
 
     seen_profile = -1
     seen_config = -1
+    last_status = 0.0
     while True:
         if seen_config != state.config_version:  # phone picked another screen / marker
             seen_config = state.config_version
             if state.marker_spec is not None and state.marker_pos_h is not None:
                 vision.configure(state.marker_spec, state.marker_pos_h)
+            vision.prior_position_h = engine.default_position  # tells the tracker where the user is expected to stand
         if seen_profile != state.profile_version:  # camera changed / profile saved -> hand intrinsics to the tracker
             seen_profile = state.profile_version
             cam = state.camera or {}
@@ -186,10 +198,21 @@ def main() -> None:
             if img is not None:
                 # orientation exactly at the instant this frame was captured (phone clock -> phone clock)
                 q_frame = state.sensors.orientation_at(raw.t_phone_ms)
-                res = vision.process(img, q_frame)
+                res = vision.process(img, q_frame, raw.screen_angle)
                 last_info = res.info
                 if res.phone_position is not None:
                     engine.set_phone_position(res.phone_position)
+                    put_text(
+                        res.annotated,
+                        f"distance to screen {res.distance_screen_m:.2f} m | to marker {res.distance_marker_m:.2f} m",
+                        (10, res.annotated.shape[0] - 40),
+                        0.6,
+                        (120, 255, 255),
+                        2,
+                    )
+                    # heading from the marker: only trust it when gravity (IMU) and the marker agree on "up"
+                    if args.auto_yaw and res.yaw_offset_rad is not None and (res.tilt_residual_deg or 0.0) < 12.0:
+                        engine.set_vision_yaw(res.yaw_offset_rad)
                 last_img = res.annotated
 
                 off = state.sensors.clock_offset_ms()
@@ -209,6 +232,17 @@ def main() -> None:
         if now - fps_t0 >= 1.0:
             video_fps = fps_count / (now - fps_t0)
             fps_count, fps_t0 = 0, now
+
+        if not gui:  # headless: a one-line status once per second, Ctrl+C to quit (handled below)
+            if now - last_status >= 1.0:
+                last_status = now
+                st = engine.state
+                px = f"{st.hit_px[0]:.0f},{st.hit_px[1]:.0f}px" if st.hit_px else "no aim"
+                print(
+                    f"[status] video {video_fps:4.1f} fps | sensors {state.sensors.rate_hz():5.1f} Hz | aim {px} | "
+                    f"distance {st.distance_screen_m:.2f} m ({'fallback' if st.position_is_default else 'vision'}) | {last_info}"
+                )
+            continue
 
         view = last_img.copy()
         if now - last_frame_ts > 1.5 and last_img is not waiting:
@@ -234,8 +268,13 @@ def main() -> None:
             mouse.enabled = not mouse.enabled
             print(f"[mouse] {'enabled' if mouse.enabled else 'disabled'}")
 
-    cv2.destroyAllWindows()
+    mouse.enabled = False  # releases a held button
+    if gui:
+        cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n[main] bye")

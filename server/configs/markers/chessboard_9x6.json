@@ -3,7 +3,7 @@
   "type": "chessboard",
   "inner_corners": [7, 7],
   "square_size_m": 0.0425,
-  "distance_from_screen_m": 2.0,
+  "distance_from_screen_m": 0.845,
   "offset_right_m": 0.0,
   "height_above_floor_m": 0.0,
   "rotation_deg": 0.0,

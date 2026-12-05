@@ -69,6 +69,8 @@ def build_app(state: SharedState, dist_dir: Path) -> web.Application:
                     print(f"[net] phone: {d.get('ua', '')[:90]}")
         finally:
             state.sensor_connected = False
+            if state.engine is not None and state.engine.mouse is not None:
+                state.engine.mouse.release()  # never leave the mouse button stuck down
             print("[net] sensors disconnected")
         return ws
 
