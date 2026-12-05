@@ -14,6 +14,7 @@ let reconnectTimer = null;
 let canvas = null;
 let ctx = null;
 let quality = 0.6;
+let hello = null; // camera identity, sent as a text message every time the socket opens
 let maxBuffered = 256 * 1024; // drop frames when the socket backlog is bigger than this
 let busy = false;
 let frameId = 0;
@@ -40,7 +41,10 @@ function connect() {
   }
   ws.binaryType = "arraybuffer";
   post({ type: "status", state: "connecting" });
-  ws.onopen = () => post({ type: "status", state: "open" });
+  ws.onopen = () => {
+    post({ type: "status", state: "open" });
+    if (hello) ws.send(JSON.stringify(hello));
+  };
   ws.onclose = () => {
     post({ type: "status", state: "closed" });
     ws = null;
@@ -115,6 +119,7 @@ self.onmessage = (e) => {
     case "open":
       url = m.url;
       quality = m.quality;
+      hello = m.hello || null;
       wantOpen = true;
       if (ws) {
         try { ws.close(); } catch (_) { /* noop */ }

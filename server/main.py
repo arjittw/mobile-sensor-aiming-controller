@@ -18,6 +18,7 @@ import numpy as np
 
 from certs import ensure_cert, lan_ips
 from net import start_server_thread
+from profiles import CameraProfiles
 from pipeline import AimEngine, MouseDriver, ScreenConfig, SharedState, VisionTracker
 from sensor_buffer import quat_to_matrix
 
@@ -109,6 +110,8 @@ def main() -> None:
     mouse.start()
     engine.mouse = mouse
     state.engine = engine
+    state.profiles = CameraProfiles(HERE / "calibration")
+    engine.on_calibrated = state.save_yaw
     vision = VisionTracker()
 
     ips = lan_ips()
@@ -143,7 +146,12 @@ def main() -> None:
     last_info = ""
     last_frame_ts = 0.0
 
+    seen_profile = -1
     while True:
+        if seen_profile != state.profile_version:  # camera changed / profile saved -> hand intrinsics to the tracker
+            seen_profile = state.profile_version
+            cm = (state.profile or {}).get("camera_matrix")
+            vision.CAMERA_MATRIX = np.array(cm, dtype=float) if cm else None
         state.frame_event.wait(0.01)
         raw = state.take_frame()
         if raw is not None:
@@ -182,7 +190,7 @@ def main() -> None:
         put_text(
             view,
             f"video {video_fps:4.1f} fps | lag {lag_txt} | sensors {state.sensors.rate_hz():5.1f} Hz "
-            f"[{state.sensors.source}] | {last_info}",
+            f"[{state.sensors.source}] | cam {state.camera_key or '?'} | {last_info}",
             (10, 20),
             0.5,
             (120, 255, 120) if state.sensor_connected else (100, 100, 255),

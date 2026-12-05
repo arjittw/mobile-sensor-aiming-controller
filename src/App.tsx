@@ -78,7 +78,7 @@ export default function App() {
   const [hz, setHz] = useState(60);
   const [motion, setMotion] = useState(true);
   const [sendVideo, setSendVideo] = useState(true);
-  const [facing, setFacing] = useState<"environment" | "user">("environment");
+  const facing = "environment" as const; // default lens; use "Scan all cameras" -> Device to pick another
   const [cams, setCams] = useState<CameraInfo[]>([]);
   const [camId, setCamId] = useState(""); // "" = just use facing
   const [zoom, setZoom] = useState(1);
@@ -260,12 +260,6 @@ export default function App() {
           {sendVideo && (
             <div className="space-y-3 rounded-xl bg-zinc-900/50 p-3 ring-1 ring-zinc-800">
               <div className="grid grid-cols-2 gap-3">
-                <Field label="Camera">
-                  <select className={inputCls} value={facing} onChange={(e) => setFacing(e.target.value as any)}>
-                    <option value="environment">Back</option>
-                    <option value="user">Front</option>
-                  </select>
-                </Field>
                 <Field label="Resolution">
                   <select className={inputCls} value={resIdx} onChange={(e) => setResIdx(+e.target.value)}>
                     {RESOLUTIONS.map((r, i) => (
@@ -295,7 +289,7 @@ export default function App() {
                   {scanning ? "Scanning…" : cams.length ? `Rescan cameras (${cams.length} found)` : "Scan all cameras"}
                 </button>
                 {cams.length > 0 && (
-                  <Field label="Device" hint="Pick a specific lens. Overrides Back / Front above.">
+                  <Field label="Device" hint="Pick a specific lens (default: back camera).">
                     <select className={inputCls} value={camId} onChange={(e) => setCamId(e.target.value)}>
                       <option value="">Auto (use Back / Front)</option>
                       {cams.map((c) => (

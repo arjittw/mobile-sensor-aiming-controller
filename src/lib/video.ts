@@ -125,7 +125,19 @@ export class VideoStreamer {
         };
       }
     };
-    this.worker.postMessage({ type: "open", url, quality: opts.quality });
+    // identify the camera ONCE (worker re-sends it after a reconnect) so the PC can pick its calibration profile
+    const track = this.stream.getVideoTracks()[0];
+    const st: any = track.getSettings?.() ?? {};
+    const hello = {
+      k: "hello",
+      name: track.label || "camera",
+      deviceId: opts.deviceId ?? st.deviceId ?? "",
+      facing: st.facingMode ?? opts.facing,
+      zoom: typeof st.zoom === "number" ? st.zoom : opts.zoom ?? 1,
+      w: st.width ?? videoEl.videoWidth,
+      h: st.height ?? videoEl.videoHeight,
+    };
+    this.worker.postMessage({ type: "open", url, quality: opts.quality, hello });
     this.scheduleNext();
   }
 

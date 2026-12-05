@@ -26,11 +26,12 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Callable, Optional
 
 import cv2
 import numpy as np
 
+from profiles import CameraProfiles, camera_key
 from sensor_buffer import SensorBuffer, quat_to_matrix
 
 # Device-frame axis the user aims with: +Y = top edge of the phone. (Camera looks along -Z = floor.)
@@ -63,6 +64,44 @@ class SharedState:
         self.video_connected = False
         self.sensor_connected = False
         self.last_button: dict[str, bool] = {}
+        # --- per-camera calibration profiles
+        self.profiles: Optional[CameraProfiles] = None
+        self.camera: Optional[dict] = None  # last hello from the phone's video socket
+        self.camera_key: Optional[str] = None
+        self.profile: Optional[dict] = None  # profile of the active camera
+        self.profile_version = 0  # bumped whenever the active profile changes (GUI thread polls this)
+
+    def set_camera(self, info: dict) -> None:
+        """Phone told us which camera it streams -> switch to that camera's calibration profile."""
+        zoom = float(info.get("zoom") or 1.0)
+        key = camera_key(info.get("name", ""), zoom)
+        self.camera, self.camera_key = info, key
+        self.profile = self.profiles.load(key) if self.profiles else None
+        self.profile_version += 1
+        yaw = (self.profile or {}).get("yaw_offset_deg")
+        if self.engine is not None:
+            self.engine.set_yaw_offset_deg(yaw)
+        print(
+            f"[camera] {info.get('name')!r} zoom {zoom:g} {info.get('w')}x{info.get('h')} -> profile '{key}': "
+            + (f"yaw offset {yaw:.1f} deg loaded" if yaw is not None else "not calibrated yet (press c / Calibrate)")
+        )
+
+    def save_yaw(self, yaw_deg: float) -> None:
+        """Called by AimEngine after a calibration: store it in the ACTIVE camera's profile."""
+        if self.profiles is None or self.camera_key is None:
+            print("[camera] calibrated, but no camera has announced itself yet - not saved to a profile")
+            return
+        info = self.camera or {}
+        self.profile = self.profiles.update(
+            self.camera_key,
+            name=info.get("name"),
+            zoom=info.get("zoom"),
+            width=info.get("w"),
+            height=info.get("h"),
+            yaw_offset_deg=yaw_deg,
+        )
+        self.profile_version += 1
+        print(f"[camera] saved calibration to profile '{self.camera_key}'")
 
     def put_frame(self, f: RawFrame) -> None:
         with self._frame_lock:
@@ -176,6 +215,7 @@ class AimEngine:
         self._latest_q: Optional[np.ndarray] = None
         self.state = AimState(phone_position=self._default_pos.copy())
         self.mouse: "MouseDriver | None" = None
+        self.on_calibrated: Optional[Callable[[float], None]] = None  # called with yaw offset (deg) after calibrate()
 
     # ---- inputs
     def set_phone_position(self, pos: np.ndarray) -> None:
@@ -219,7 +259,16 @@ class AimEngine:
             have = np.arctan2(d[1], d[0])
             self.yaw_offset = float(want - have)
             self._filtered = None
-        print(f"[aim] calibrated, yaw offset = {np.degrees(self.yaw_offset):.1f} deg")
+        deg = float(np.degrees(self.yaw_offset))
+        print(f"[aim] calibrated, yaw offset = {deg:.1f} deg")
+        if self.on_calibrated is not None:
+            self.on_calibrated(deg)
+
+    def set_yaw_offset_deg(self, deg: Optional[float]) -> None:
+        """Load a stored calibration (None = this camera was never calibrated -> reset to 0)."""
+        with self._lock:
+            self.yaw_offset = float(np.radians(deg)) if deg is not None else 0.0
+            self._filtered = None
 
     # ---- maths
     def _current_position(self) -> np.ndarray:

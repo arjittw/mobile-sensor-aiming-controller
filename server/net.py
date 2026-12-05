@@ -70,6 +70,14 @@ def build_app(state: SharedState, dist_dir: Path) -> web.Application:
         print(f"[net] video connected from {request.remote}")
         try:
             async for msg in ws:
+                if msg.type == WSMsgType.TEXT:  # sent once per connection: which camera is this?
+                    try:
+                        d = json.loads(msg.data)
+                    except ValueError:
+                        continue
+                    if d.get("k") == "hello":
+                        state.set_camera(d)
+                    continue
                 if msg.type != WSMsgType.BINARY:
                     continue
                 recv_ms = time.time() * 1000.0
