@@ -24,7 +24,7 @@ Origin = centre of the screen's lit area. `+X` right, `+Y` into the screen (you 
 | `width_m`, `height_m` | **lit area** only (no bezel) |
 | `resolution_px` | `[w, h]` of the display; omit to auto-detect the primary display |
 | `origin_px` | top-left of this display inside the OS desktop (`[0,0]` for the primary; 2nd display e.g. `[2560,0]`) |
-| `center_height_m` | floor -> middle of the picture. Used to put floor markers at the right height |
+| `bottom_height_m` | floor -> **bottom edge of the lit picture** (easy to measure with a tape). The centre height is computed automatically: `bottom_height_m + height_m / 2`. Used to put floor markers at the right height. (Old files with `center_height_m` still load.) |
 | `default_phone_pos_m` | `[x,y,z]` fallback standing position (H-frame) used until vision provides one |
 | `notes` | free text |
 
@@ -43,7 +43,7 @@ ArUco: `dictionary` (e.g. `DICT_4X4_50`), `marker_id`, `marker_size_m` (side of 
 Chessboard: `inner_corners` `[cols, rows]` (inner corners, not squares), `square_size_m`.
 
 Marker centre in the world frame is computed as
-`(offset_right_m, -distance_from_screen_m, -screen.center_height_m + height_above_floor_m)`.
+`(offset_right_m, -distance_from_screen_m, -(screen.bottom_height_m + screen.height_m / 2) + height_above_floor_m)`.
 
 ## Measuring tips
 * Measure the **printout**, not the file. Printers scale. Measure 10 chessboard squares and divide.

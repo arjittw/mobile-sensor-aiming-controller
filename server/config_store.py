@@ -34,9 +34,14 @@ class ScreenSpec:
     px_w: Optional[int] = None  # None -> auto-detect (primary display)
     px_h: Optional[int] = None
     origin_px: tuple[int, int] = (0, 0)  # top-left of this display inside the OS desktop (2nd display: e.g. [1920, 0])
-    center_height_m: float = 1.0  # screen centre above the floor
+    bottom_height_m: float = 1.0  # floor -> bottom edge of the LIT area (what you measure with a tape)
     default_phone_pos_m: tuple[float, float, float] = (0.0, -2.0, -0.2)  # fallback until vision works (H-frame)
     notes: str = ""
+
+    @property
+    def center_height_m(self) -> float:
+        """Floor -> middle of the picture. Derived: you never have to measure or type it."""
+        return self.bottom_height_m + self.height_m / 2.0
 
 
 @dataclass
@@ -91,15 +96,24 @@ def parse_screen(id: str, d: dict) -> ScreenSpec:
         if px_w <= 0 or px_h <= 0:
             raise ValueError("'resolution_px' must be positive")
     ox, oy = (int(v) for v in _vec(d, "origin_px", 2, (0, 0)))
+    height_m = _num(d, "height_m", positive=True)
+    if d.get("bottom_height_m") is not None:
+        bottom = _num(d, "bottom_height_m")
+        if bottom < 0:
+            raise ValueError("'bottom_height_m' must be >= 0")
+    elif d.get("center_height_m") is not None:  # legacy files: convert centre -> bottom edge
+        bottom = _num(d, "center_height_m") - height_m / 2.0
+    else:
+        raise ValueError("missing 'bottom_height_m' (floor to the bottom edge of the lit area)")
     return ScreenSpec(
         id=id,
         name=str(d.get("name") or id),
         width_m=_num(d, "width_m", positive=True),
-        height_m=_num(d, "height_m", positive=True),
+        height_m=height_m,
         px_w=px_w,
         px_h=px_h,
         origin_px=(ox, oy),
-        center_height_m=_num(d, "center_height_m", 1.0),
+        bottom_height_m=bottom,
         default_phone_pos_m=_vec(d, "default_phone_pos_m", 3, (0.0, -2.0, -0.2)),  # type: ignore[arg-type]
         notes=str(d.get("notes", "")),
     )
@@ -146,7 +160,10 @@ def marker_position_h(marker: MarkerSpec, screen: ScreenSpec) -> tuple[float, fl
 
 def summarize_screen(s: ScreenSpec) -> str:
     res = f"{s.px_w}×{s.px_h}px" if s.px_w else "auto resolution"
-    return f"{s.width_m:.3f} × {s.height_m:.3f} m · {res} · centre {s.center_height_m:.2f} m high"
+    return (
+        f"{s.width_m:.3f} × {s.height_m:.3f} m · {res} · bottom edge {s.bottom_height_m:.2f} m, "
+        f"centre {s.center_height_m:.2f} m (auto) above floor"
+    )
 
 
 def summarize_marker(m: MarkerSpec) -> str:

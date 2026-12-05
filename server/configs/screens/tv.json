@@ -1,10 +1,10 @@
 {
-  "name": "Living-room TV 55\" 4K",
-  "width_m": 1.217,
+  "name": "TV 55\" 4K",
+  "width_m": 1.218,
   "height_m": 0.685,
   "resolution_px": [3840, 2160],
   "origin_px": [0, 0],
-  "center_height_m": 0.95,
+  "bottom_height_m": 0.6,
   "default_phone_pos_m": [0.0, -3.0, -0.2],
-  "notes": "EXAMPLE VALUES - measure your own. If the TV is a 2nd display, set origin_px to its top-left corner in the desktop, e.g. [2560, 0]."
+  "notes": "Size = 55\" 16:9 lit area (calculated). MEASURE bottom_height_m: floor -> bottom edge of the PICTURE (not the bezel / not the stand). The centre height is computed automatically. If the TV is a 2nd display, set origin_px to its top-left corner in the desktop, e.g. [2560, 0]."
 }
