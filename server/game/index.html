@@ -16,8 +16,8 @@
  *
  *  - Enemies fly out of the vanishing point towards you and grow (simple perspective: s = F / (F + z)).
  *  - AIM  : the phone (via /ws/game) -> reticle. FIRE hits whatever is under the reticle.
- *  - MOVE : phone touchpad (stick vector) -> spaceship. Enemies that reach you while you are in their lane hurt. Tap = dash.
- *  - Fallback without the phone: mouse = aim, click/Space = fire, arrows/WASD = move, Shift = dash.
+ *  - MOVE : phone touchpad (stick vector) -> spaceship. Enemies that reach you while you are in their lane hurt.
+ *  - Fallback without the phone: mouse = aim, click/Space = fire, arrows/WASD = move.
  */
 const cv = document.getElementById('c');
 const g = cv.getContext('2d');
@@ -28,14 +28,12 @@ const F = 14;            // focal length: bigger = flatter perspective
 const ZMAX = 70;         // spawn depth
 const SHIP_R = 24;       // px
 const FIRE_GAP = 0.14;   // s between shots while FIRE is held
-const DASH_TIME = 0.18, DASH_CD = 0.9;
-
 // ---------------------------------------------------------------- state
 let mode = 'ready';      // ready | play | over
-let score = 0, best = +(localStorage.getItem('aimlink-best') || 0), lives = 3, level = 1, kills = 0;
+let score = 0, lives = 3, level = 1, kills = 0;
 let enemies = [], parts = [], shots = [], stars = [];
 let spawnT = 0, fireT = 0, invuln = 0, shake = 0, overT = 0, gridOff = 0, flash = 0;
-const ship = { x: 0, y: 0, vx: 0, vy: 0, dashT: 0, dashCd: 0, dirx: 0, diry: -1 };
+const ship = { x: 0, y: 0, vx: 0, vy: 0 };
 const aim = { x: 0, y: 0 };
 let firing = false;
 
@@ -80,12 +78,11 @@ function start() {
   mode = 'play'; score = 0; lives = 3; level = 1; kills = 0;
   enemies = []; parts = []; shots = [];
   spawnT = 0.6; invuln = 1.2; shake = 0;
-  ship.x = W / 2; ship.y = H * 0.78; ship.vx = ship.vy = 0; ship.dashT = 0;
+  ship.x = W / 2; ship.y = H * 0.78; ship.vx = ship.vy = 0;
 }
 
 function gameOver() {
   mode = 'over'; overT = 0;
-  if (score > best) { best = score; localStorage.setItem('aimlink-best', best); }
 }
 
 function setFire(down) {
@@ -93,12 +90,6 @@ function setFire(down) {
     if (mode === 'ready' || (mode === 'over' && overT > 1)) start();
   }
   firing = down;
-}
-
-function dash() {
-  if (mode !== 'play' || ship.dashCd > 0) return;
-  ship.dashT = DASH_TIME; ship.dashCd = DASH_CD; invuln = Math.max(invuln, DASH_TIME + 0.1);
-  boom(ship.x, ship.y, 14, 190, 200);
 }
 
 function spawn() {
@@ -145,15 +136,12 @@ function update(dt) {
   let ix = padX || kx, iy = padY || ky;
   const m = Math.hypot(ix, iy); if (m > 1) { ix /= m; iy /= m; }
 
-  if (m > 0.2) { ship.dirx = ix / m; ship.diry = iy / m; }
   const sp = Math.max(W, H) * 0.7;
-  let tvx = ix * sp, tvy = iy * sp;
-  if (ship.dashT > 0) { ship.dashT -= dt; tvx = ship.dirx * sp * 3; tvy = ship.diry * sp * 3; ship.vx = tvx; ship.vy = tvy; }
+  const tvx = ix * sp, tvy = iy * sp;
   ship.vx += (tvx - ship.vx) * Math.min(1, dt * 14);
   ship.vy += (tvy - ship.vy) * Math.min(1, dt * 14);
   ship.x = Math.min(Math.max(ship.x + ship.vx * dt, 30), W - 30);
   ship.y = Math.min(Math.max(ship.y + ship.vy * dt, 30), H - 30);
-  ship.dashCd = Math.max(0, ship.dashCd - dt);
   invuln = Math.max(0, invuln - dt);
 
   if (mode !== 'play') {
@@ -236,7 +224,7 @@ function drawShip() {
   if (invuln > 0 && Math.floor(invuln * 12) % 2 === 0) return;
   const tilt = Math.max(-0.5, Math.min(0.5, ship.vx / (Math.max(W, H) * 0.7) * 0.8));
   g.save(); g.translate(ship.x, ship.y); g.rotate(tilt);
-  const fl = 10 + Math.random() * 10 + (ship.dashT > 0 ? 24 : 0);
+  const fl = 10 + Math.random() * 10;
   g.fillStyle = '#ffb347'; g.beginPath(); g.moveTo(-7, 16); g.lineTo(0, 16 + fl); g.lineTo(7, 16); g.fill();
   g.fillStyle = '#10243f'; g.strokeStyle = '#4de1ff'; g.lineWidth = 2.5;
   g.beginPath(); g.moveTo(0, -26); g.lineTo(24, 18); g.lineTo(10, 12); g.lineTo(0, 20); g.lineTo(-10, 12); g.lineTo(-24, 18); g.closePath();
@@ -263,34 +251,22 @@ function text(t, x, y, size, color = '#fff', align = 'center', weight = '700') {
 
 function drawHUD() {
   text(`SCORE ${score}`, 20, 38, 26, '#fff', 'left');
-  text(`LEVEL ${level}  ·  BEST ${best}`, 20, 62, 14, '#9aa4d0', 'left', '500');
+  text(`LEVEL ${level}`, 20, 62, 14, '#9aa4d0', 'left', '500');
   for (let i = 0; i < 3; i++) {                       // lives
     g.save(); g.translate(W - 36 - i * 34, 30); g.scale(0.55, 0.55);
     g.fillStyle = i < lives ? '#4de1ff' : '#243050';
     g.beginPath(); g.moveTo(0, -26); g.lineTo(24, 18); g.lineTo(0, 10); g.lineTo(-24, 18); g.closePath(); g.fill(); g.restore();
   }
-  // dash meter
-  const k = 1 - ship.dashCd / DASH_CD;
-  g.fillStyle = '#1b2240'; g.fillRect(W / 2 - 60, H - 22, 120, 6);
-  g.fillStyle = k >= 1 ? '#4dffb8' : '#4d6bff'; g.fillRect(W / 2 - 60, H - 22, 120 * k, 6);
-  text('DASH · tap the pad / Shift', W / 2, H - 30, 11, '#7f89b8', 'center', '500');
-
-  const usingPhone = phoneConnected && performance.now() - lastAimAt < 1500;
-  const status = !wsOpen ? '○ server offline' : usingPhone ? '● phone aiming' : phoneConnected ? '● phone connected - point at the screen' : '○ no phone - mouse / keyboard mode';
-  text(status, W / 2, 26, 13, usingPhone ? '#4dffb8' : '#ffb347', 'center', '600');
 }
 
 function drawOverlay() {
   if (mode === 'play') return;
   g.fillStyle = 'rgba(5,6,15,0.55)'; g.fillRect(0, 0, W, H);
   if (mode === 'ready') {
-    text('AIMLINK ARCADE', W / 2, H * 0.34, Math.min(64, W / 10), '#4de1ff');
-    text('Aim with your phone  ·  FIRE to shoot  ·  touchpad to fly', W / 2, H * 0.34 + 44, 20, '#cfd6ff', 'center', '500');
-    text('Shoot the incoming rocks. Don’t let them hit your ship.', W / 2, H * 0.34 + 74, 16, '#9aa4d0', 'center', '500');
-    if (Math.floor(performance.now() / 500) % 2) text('PRESS FIRE TO START', W / 2, H * 0.34 + 140, 28, '#4dffb8');
+    text('FIRE TO START', W / 2, H * 0.4, 20, '#cfd6ff', 'center', '500');
   } else {
     text('GAME OVER', W / 2, H * 0.36, Math.min(64, W / 10), '#ff4d6d');
-    text(`Score ${score}   ·   Best ${best}`, W / 2, H * 0.36 + 46, 24, '#fff');
+    text(`Score ${score}`, W / 2, H * 0.36 + 46, 24, '#fff');
     if (overT > 1 && Math.floor(performance.now() / 500) % 2) text('PRESS FIRE TO PLAY AGAIN', W / 2, H * 0.36 + 100, 24, '#4dffb8');
   }
 }
@@ -337,7 +313,6 @@ function onMsg(m) {
       lastPadAt = performance.now();
       if (m.e === 'move') { padX = m.x; padY = m.y; }
       else if (m.e === 'down' || m.e === 'up') { padX = padY = 0; }
-      else if (m.e === 'tap') dash();
       break;
   }
 }
@@ -362,7 +337,6 @@ addEventListener('keydown', e => {
   if (e.key.startsWith('Arrow') || e.key === ' ') e.preventDefault();
   const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
   if (k === ' ') { if (!e.repeat) setFire(true); return; }
-  if (k === 'Shift') { dash(); return; }
   keys[k] = true;
 });
 addEventListener('keyup', e => {
