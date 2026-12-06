@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import PhoneModel from "./components/PhoneModel";
 import SetupPicker from "./components/SetupPicker";
 import CalibrationScreen from "./components/CalibrationScreen";
+import TouchPad from "./components/TouchPad";
 import { SensorStreamer, type Quat, type SensorSource, type SensorStats } from "./lib/sensors";
 import { RESOLUTIONS, VideoStreamer, emptyVideoStats, listCameras, type CameraInfo, type VideoStats } from "./lib/video";
 
@@ -91,8 +92,19 @@ export default function App() {
   const [vStats, setVStats] = useState<VideoStats>(emptyVideoStats);
   const [aim, setAim] = useState({ heading: 0, elev: 0 });
   const [firing, setFiring] = useState(false);
+  const [gameOpen, setGameOpen] = useState(false); // is /game open on the PC? (touchpad then steers the spaceship)
 
   const secure = typeof window !== "undefined" && window.isSecureContext;
+  useEffect(() => {
+    const sc = sensors.current;
+    sc.onServerMsg = (m) => {
+      if (m.k === "mode") setGameOpen(!!m.game);
+    };
+    return () => {
+      sc.onServerMsg = null;
+    };
+  }, []);
+
   const getQuat = useCallback(() => sensors.current.latestQ, []);
 
   useEffect(() => {
@@ -431,6 +443,7 @@ export default function App() {
             >
               FIRE
             </button>
+            <TouchPad onPad={(m) => sensors.current.pad(m)} game={gameOpen} />
             <button onClick={stop} className="col-span-2 rounded-2xl py-3 text-sm text-zinc-400 ring-1 ring-zinc-800 active:bg-zinc-900">
               Stop &amp; disconnect
             </button>

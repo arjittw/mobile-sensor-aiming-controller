@@ -39,6 +39,8 @@ export class SensorStreamer {
   stats: SensorStats = { hz: 0, rttMs: null, state: "idle", active: "-", error: null };
   latestQ: Quat = [0, 0, 0, 1];
   hasReading = false;
+  /** messages from the PC other than pong, e.g. {k:"mode", game:boolean} */
+  onServerMsg: ((m: any) => void) | null = null;
 
   private ws: WebSocket | null = null;
   private url = "";
@@ -107,6 +109,11 @@ export class SensorStreamer {
     this.send({ k: "btn", name, down, t: nowEpochMs() });
   }
 
+  /** Touchpad events. Only "move" may be dropped when the socket is backed up; down/up/tap always go out. */
+  pad(msg: { e: string; x: number; y: number; dx: number; dy: number }) {
+    this.send({ k: "pad", ...msg, t: nowEpochMs() }, msg.e !== "move");
+  }
+
   // ---------------------------------------------------------------- socket
   private openSocket() {
     if (!this.wantOpen) return;
@@ -136,6 +143,8 @@ export class SensorStreamer {
         const m = JSON.parse(ev.data);
         if (m.k === "pong") {
           this.stats = { ...this.stats, rttMs: nowEpochMs() - m.t };
+        } else {
+          this.onServerMsg?.(m);
         }
       } catch { /* ignore */ }
     };
@@ -157,11 +166,11 @@ export class SensorStreamer {
     }, 1000);
   }
 
-  private send(obj: unknown) {
+  private send(obj: unknown, force = false) {
     const ws = this.ws;
     if (!ws || ws.readyState !== 1) return;
     // Sensor data is only useful when fresh. If the socket is backed up, skip instead of queueing.
-    if (ws.bufferedAmount > 64 * 1024) return;
+    if (!force && ws.bufferedAmount > 64 * 1024) return;
     ws.send(JSON.stringify(obj));
   }
 

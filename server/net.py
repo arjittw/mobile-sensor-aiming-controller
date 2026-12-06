@@ -2,6 +2,8 @@
 
   GET  /              the phone web app (the Vite build in ../dist)
   WS   /ws/sensors    small JSON messages: orientation, motion, buttons, ping   (low latency path)
+  GET  /game          the 2D shooter (server/game/index.html) - optional second client, see game_hub.py
+  WS   /ws/game       aim / fire / touchpad events for the game page (server -> game)
   WS   /ws/video      binary: [u32 header_len][header json][jpeg]               (heavy path)
   GET  /api/configs         screen + marker configs from server/configs/ and the active selection
   POST /api/configs/active  {"screen": id, "marker": id}  -> activate (and remember) a setup
@@ -28,17 +30,31 @@ from pathlib import Path
 from aiohttp import WSMsgType, web
 
 from calibration import summarize_profile
+from game_hub import GameHub
 from pipeline import RawFrame, SharedState
+
+GAME_DIR = Path(__file__).resolve().parent / "game"
 
 
 def build_app(state: SharedState, dist_dir: Path) -> web.Application:
     app = web.Application()
+    hub = GameHub(state)
+
+    async def start_pump(app_: web.Application) -> None:
+        app_["aim_pump"] = asyncio.get_running_loop().create_task(hub.aim_pump())
+
+    async def stop_pump(app_: web.Application) -> None:
+        app_["aim_pump"].cancel()
+
+    app.on_startup.append(start_pump)
+    app.on_cleanup.append(stop_pump)
 
     async def ws_sensors(request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=10)
         await ws.prepare(request)
         state.sensor_connected = True
         print(f"[net] sensors connected from {request.remote}")
+        await hub.phone_joined(ws)
         try:
             async for msg in ws:
                 if msg.type != WSMsgType.TEXT:
@@ -64,6 +80,10 @@ def build_app(state: SharedState, dist_dir: Path) -> web.Application:
                         state.engine.calibrate()
                     elif name == "fire" and state.engine and state.engine.mouse:
                         state.engine.mouse.button(down)
+                    if name == "fire":
+                        await hub.on_fire(down)  # also shoots in /game, if one is open
+                elif k == "pad":
+                    await hub.on_pad(d)  # touchpad: arrow keys (mouse mode) or spaceship (game open)
                 elif k == "hello":
                     state.sensors.client_info = d
                     print(f"[net] phone: {d.get('ua', '')[:90]}")
@@ -71,7 +91,20 @@ def build_app(state: SharedState, dist_dir: Path) -> web.Application:
             state.sensor_connected = False
             if state.engine is not None and state.engine.mouse is not None:
                 state.engine.mouse.release()  # never leave the mouse button stuck down
+            await hub.phone_left(ws)  # also lets go of arrow keys
+            await hub.on_fire(False)
             print("[net] sensors disconnected")
+        return ws
+
+    async def ws_game(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(heartbeat=10)
+        await ws.prepare(request)
+        await hub.game_joined(ws)
+        try:
+            async for _ in ws:  # the game only listens; ignore anything it sends
+                pass
+        finally:
+            await hub.game_left(ws)
         return ws
 
     async def ws_video(request: web.Request) -> web.WebSocketResponse:
@@ -195,7 +228,16 @@ def build_app(state: SharedState, dist_dir: Path) -> web.Application:
             )
         return web.FileResponse(f)
 
+    async def game_page(_: web.Request) -> web.StreamResponse:
+        f = GAME_DIR / "index.html"
+        if not f.exists():
+            return web.Response(status=404, text="server/game/index.html is missing")
+        return web.FileResponse(f)
+
     app.middlewares.append(no_cache)
+    app.router.add_get("/ws/game", ws_game)
+    app.router.add_get("/game", game_page)
+    app.router.add_get("/game/", game_page)
     app.router.add_get("/ws/sensors", ws_sensors)
     app.router.add_get("/ws/video", ws_video)
     app.router.add_get("/api/configs", api_configs)

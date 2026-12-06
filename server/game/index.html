@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no" />
+<title>AimLink Arcade</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05060f; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: none; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+/* AimLink Arcade - tiny 2D "perspective" shooter.
+ *
+ *  - Enemies fly out of the vanishing point towards you and grow (simple perspective: s = F / (F + z)).
+ *  - AIM  : the phone (via /ws/game) -> reticle. FIRE hits whatever is under the reticle.
+ *  - MOVE : phone touchpad (stick vector) -> spaceship. Enemies that reach you while you are in their lane hurt. Tap = dash.
+ *  - Fallback without the phone: mouse = aim, click/Space = fire, arrows/WASD = move, Shift = dash.
+ */
+const cv = document.getElementById('c');
+const g = cv.getContext('2d');
+let W = 0, H = 0, VPX = 0, VPY = 0, R0 = 60;
+
+// ---------------------------------------------------------------- tuning
+const F = 14;            // focal length: bigger = flatter perspective
+const ZMAX = 70;         // spawn depth
+const SHIP_R = 24;       // px
+const FIRE_GAP = 0.14;   // s between shots while FIRE is held
+const DASH_TIME = 0.18, DASH_CD = 0.9;
+
+// ---------------------------------------------------------------- state
+let mode = 'ready';      // ready | play | over
+let score = 0, best = +(localStorage.getItem('aimlink-best') || 0), lives = 3, level = 1, kills = 0;
+let enemies = [], parts = [], shots = [], stars = [];
+let spawnT = 0, fireT = 0, invuln = 0, shake = 0, overT = 0, gridOff = 0, flash = 0;
+const ship = { x: 0, y: 0, vx: 0, vy: 0, dashT: 0, dashCd: 0, dirx: 0, diry: -1 };
+const aim = { x: 0, y: 0 };
+let firing = false;
+
+// inputs
+let phoneConnected = false, wsOpen = false, lastAimAt = 0, lastPadAt = 0;
+let padX = 0, padY = 0;
+const keys = {};
+
+function resize() {
+  const d = Math.min(window.devicePixelRatio || 1, 2);
+  const ow = W, oh = H;
+  W = innerWidth; H = innerHeight;
+  cv.width = Math.round(W * d); cv.height = Math.round(H * d);
+  g.setTransform(d, 0, 0, d, 0, 0);
+  VPX = W / 2; VPY = H * 0.4;
+  R0 = Math.min(W, H) * 0.075;
+  if (ow) { ship.x *= W / ow; ship.y *= H / oh; aim.x *= W / ow; aim.y *= H / oh; }
+  else { ship.x = W / 2; ship.y = H * 0.78; aim.x = W / 2; aim.y = H / 2; }
+}
+addEventListener('resize', resize);
+resize();
+
+for (let i = 0; i < 140; i++) stars.push({ tx: Math.random(), ty: Math.random(), z: Math.random() * ZMAX });
+
+// ---------------------------------------------------------------- helpers
+const rnd = (a, b) => a + Math.random() * (b - a);
+const scaleAt = z => F / (F + z);
+function project(tx, ty, z) {                       // (tx,ty) = where it would be at z=0, in screen fractions
+  const s = scaleAt(z);
+  return { x: VPX + (tx * W - VPX) * s, y: VPY + (ty * H - VPY) * s, s };
+}
+
+function boom(x, y, n, hue, spd = 260) {
+  for (let i = 0; i < n && parts.length < 400; i++) {
+    const a = Math.random() * 6.283, v = rnd(spd * 0.2, spd);
+    parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: rnd(0.3, 0.8), max: 0.8, hue });
+  }
+}
+
+// ---------------------------------------------------------------- game flow
+function start() {
+  mode = 'play'; score = 0; lives = 3; level = 1; kills = 0;
+  enemies = []; parts = []; shots = [];
+  spawnT = 0.6; invuln = 1.2; shake = 0;
+  ship.x = W / 2; ship.y = H * 0.78; ship.vx = ship.vy = 0; ship.dashT = 0;
+}
+
+function gameOver() {
+  mode = 'over'; overT = 0;
+  if (score > best) { best = score; localStorage.setItem('aimlink-best', best); }
+}
+
+function setFire(down) {
+  if (down && !firing) {
+    if (mode === 'ready' || (mode === 'over' && overT > 1)) start();
+  }
+  firing = down;
+}
+
+function dash() {
+  if (mode !== 'play' || ship.dashCd > 0) return;
+  ship.dashT = DASH_TIME; ship.dashCd = DASH_CD; invuln = Math.max(invuln, DASH_TIME + 0.1);
+  boom(ship.x, ship.y, 14, 190, 200);
+}
+
+function spawn() {
+  const aimed = Math.random() < 0.45;                 // some come straight for the ship's lane
+  let tx = aimed ? ship.x / W + rnd(-0.06, 0.06) : rnd(0.04, 0.96);
+  let ty = aimed ? ship.y / H + rnd(-0.06, 0.06) : rnd(0.12, 0.95);
+  tx = Math.min(Math.max(tx, 0.02), 0.98); ty = Math.min(Math.max(ty, 0.08), 0.97);
+  enemies.push({ tx, ty, z: ZMAX, vz: 20 + level * 1.6 + rnd(-3, 5), rot: rnd(0, 6.28), spin: rnd(-2, 2), hue: Math.random() < 0.5 ? 330 : 25 });
+}
+
+function shoot() {
+  // hit-scan at the reticle: nearest enemy under it dies
+  let best = null;
+  for (const e of enemies) {
+    const p = project(e.tx, e.ty, e.z), r = R0 * p.s * 1.15 + 6;
+    if (Math.hypot(p.x - aim.x, p.y - aim.y) <= r && (!best || e.z < best.z)) best = e;
+  }
+  shots.push({ x0: ship.x, y0: ship.y - 18, x1: aim.x, y1: aim.y, t: 0.12, hit: !!best });
+  if (best) {
+    const p = project(best.tx, best.ty, best.z);
+    boom(p.x, p.y, 26, best.hue, 320);
+    enemies.splice(enemies.indexOf(best), 1);
+    score += 10 + Math.round(best.z / ZMAX * 10);
+    if (++kills % 10 === 0) level++;
+    flash = 0.08;
+  }
+}
+
+function update(dt) {
+  gridOff = (gridOff + dt * (mode === 'play' ? 14 + level : 8)) % 10;
+  for (const s of stars) { s.z -= dt * 22; if (s.z <= 0.5) { s.z = ZMAX; s.tx = Math.random(); s.ty = Math.random(); } }
+  for (const p of parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.96; p.vy *= 0.96; p.life -= dt; }
+  parts = parts.filter(p => p.life > 0);
+  for (const s of shots) s.t -= dt;
+  shots = shots.filter(s => s.t > 0);
+  shake = Math.max(0, shake - dt * 2.5); flash = Math.max(0, flash - dt);
+  if (mode === 'over') overT += dt;
+
+  if (padX || padY) { if (performance.now() - lastPadAt > 1200) padX = padY = 0; }   // lost "up" -> let go
+
+  // stick: phone pad wins while it is being used, keyboard otherwise
+  let kx = (keys.ArrowRight || keys.d ? 1 : 0) - (keys.ArrowLeft || keys.a ? 1 : 0);
+  let ky = (keys.ArrowDown || keys.s ? 1 : 0) - (keys.ArrowUp || keys.w ? 1 : 0);
+  let ix = padX || kx, iy = padY || ky;
+  const m = Math.hypot(ix, iy); if (m > 1) { ix /= m; iy /= m; }
+
+  if (m > 0.2) { ship.dirx = ix / m; ship.diry = iy / m; }
+  const sp = Math.max(W, H) * 0.7;
+  let tvx = ix * sp, tvy = iy * sp;
+  if (ship.dashT > 0) { ship.dashT -= dt; tvx = ship.dirx * sp * 3; tvy = ship.diry * sp * 3; ship.vx = tvx; ship.vy = tvy; }
+  ship.vx += (tvx - ship.vx) * Math.min(1, dt * 14);
+  ship.vy += (tvy - ship.vy) * Math.min(1, dt * 14);
+  ship.x = Math.min(Math.max(ship.x + ship.vx * dt, 30), W - 30);
+  ship.y = Math.min(Math.max(ship.y + ship.vy * dt, 30), H - 30);
+  ship.dashCd = Math.max(0, ship.dashCd - dt);
+  invuln = Math.max(0, invuln - dt);
+
+  if (mode !== 'play') {
+    if (mode === 'ready' && Math.random() < dt * 1.2) spawn();      // attract mode: just scenery
+    for (const e of enemies) { e.z -= e.vz * dt * 0.6; e.rot += e.spin * dt; }
+    enemies = enemies.filter(e => e.z > 0);
+    return;
+  }
+
+  fireT -= dt;
+  if (firing && fireT <= 0) { fireT = FIRE_GAP; shoot(); }
+
+  spawnT -= dt;
+  if (spawnT <= 0) { spawn(); spawnT = Math.max(0.3, 1.05 - level * 0.07) * rnd(0.7, 1.2); }
+
+  for (const e of enemies) {
+    e.z -= e.vz * dt; e.rot += e.spin * dt;
+    if (e.z <= 0) {                                   // reached the ship's plane
+      const ex = e.tx * W, ey = e.ty * H;
+      if (invuln <= 0 && Math.hypot(ex - ship.x, ey - ship.y) < R0 + SHIP_R * 0.8) {
+        lives--; invuln = 1.6; shake = 1; boom(ship.x, ship.y, 40, 15, 380);
+        if (lives <= 0) gameOver();
+      }
+      e.dead = true;
+    }
+  }
+  enemies = enemies.filter(e => !e.dead);
+}
+
+// ---------------------------------------------------------------- drawing
+function drawBackground() {
+  const bg = g.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#05060f'); bg.addColorStop(VPY / H, '#1a0b33'); bg.addColorStop(1, '#070a1c');
+  g.fillStyle = bg; g.fillRect(0, 0, W, H);
+
+  g.lineWidth = 1;
+  for (const s of stars) {                            // streaks
+    const a = project(s.tx, s.ty, s.z), b = project(s.tx, s.ty, s.z + 2.5);
+    g.strokeStyle = `rgba(190,200,255,${Math.min(1, a.s * 1.4)})`;
+    g.beginPath(); g.moveTo(b.x, b.y); g.lineTo(a.x, a.y); g.stroke();
+  }
+
+  // synthwave floor
+  const floorY = H * 1.15;
+  g.strokeStyle = 'rgba(120,70,255,0.35)';
+  for (let i = 0; i < 8; i++) {
+    const z = ((i * 10 + 10 - gridOff) % 80 + 80) % 80;
+    const s = scaleAt(z), y = VPY + (floorY - VPY) * s;
+    g.beginPath(); g.moveTo(VPX - W * 1.5 * s, y); g.lineTo(VPX + W * 1.5 * s, y); g.stroke();
+  }
+  for (let k = -6; k <= 6; k++) {
+    g.beginPath(); g.moveTo(VPX, VPY); g.lineTo(VPX + k * W * 0.3, floorY); g.stroke();
+  }
+}
+
+function drawEnemy(e) {
+  const p = project(e.tx, e.ty, e.z), r = R0 * p.s;
+  if (r < 1) return;
+  const alpha = Math.min(1, (ZMAX - e.z) / 12);
+  g.save(); g.translate(p.x, p.y); g.rotate(e.rot); g.globalAlpha = alpha;
+  g.beginPath();
+  for (let i = 0; i < 8; i++) { const a = i / 8 * 6.283, rr = i % 2 ? r * 0.62 : r; g.lineTo(Math.cos(a) * rr, Math.sin(a) * rr); }
+  g.closePath();
+  g.fillStyle = `hsl(${e.hue},70%,${14 + p.s * 14}%)`; g.fill();
+  g.lineWidth = Math.max(1.5, r * 0.08); g.strokeStyle = `hsl(${e.hue},95%,62%)`; g.stroke();
+  g.rotate(-e.rot);
+  g.beginPath(); g.arc(0, 0, r * 0.28, 0, 6.283); g.fillStyle = `hsl(${e.hue},100%,70%)`; g.fill();
+  g.restore();
+}
+
+function drawLane(e) {                                // warning ring where it will land
+  if (e.z > 30) return;
+  const x = e.tx * W, y = e.ty * H, k = 1 - e.z / 30;
+  g.strokeStyle = `hsla(${e.hue},100%,65%,${0.15 + k * 0.45})`; g.lineWidth = 2;
+  g.beginPath(); g.arc(x, y, R0 + SHIP_R * 0.8, 0, 6.283); g.stroke();
+}
+
+function drawShip() {
+  if (mode === 'over') return;
+  if (invuln > 0 && Math.floor(invuln * 12) % 2 === 0) return;
+  const tilt = Math.max(-0.5, Math.min(0.5, ship.vx / (Math.max(W, H) * 0.7) * 0.8));
+  g.save(); g.translate(ship.x, ship.y); g.rotate(tilt);
+  const fl = 10 + Math.random() * 10 + (ship.dashT > 0 ? 24 : 0);
+  g.fillStyle = '#ffb347'; g.beginPath(); g.moveTo(-7, 16); g.lineTo(0, 16 + fl); g.lineTo(7, 16); g.fill();
+  g.fillStyle = '#10243f'; g.strokeStyle = '#4de1ff'; g.lineWidth = 2.5;
+  g.beginPath(); g.moveTo(0, -26); g.lineTo(24, 18); g.lineTo(10, 12); g.lineTo(0, 20); g.lineTo(-10, 12); g.lineTo(-24, 18); g.closePath();
+  g.fill(); g.stroke();
+  g.fillStyle = '#9ff'; g.beginPath(); g.ellipse(0, -2, 4, 8, 0, 0, 6.283); g.fill();
+  g.restore();
+}
+
+function drawReticle() {
+  let over = false;
+  for (const e of enemies) { const p = project(e.tx, e.ty, e.z); if (Math.hypot(p.x - aim.x, p.y - aim.y) <= R0 * p.s * 1.15 + 6) { over = true; break; } }
+  const col = over ? '#ff4d6d' : '#4dffb8', r = over ? 22 : 26;
+  g.strokeStyle = col; g.lineWidth = 2.5; g.globalAlpha = 0.95;
+  g.beginPath(); g.arc(aim.x, aim.y, r, 0, 6.283); g.stroke();
+  for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    g.beginPath(); g.moveTo(aim.x + dx * (r - 6), aim.y + dy * (r - 6)); g.lineTo(aim.x + dx * (r + 8), aim.y + dy * (r + 8)); g.stroke();
+  }
+  g.globalAlpha = 1;
+}
+
+function text(t, x, y, size, color = '#fff', align = 'center', weight = '700') {
+  g.font = `${weight} ${size}px system-ui, sans-serif`; g.textAlign = align; g.fillStyle = color; g.fillText(t, x, y);
+}
+
+function drawHUD() {
+  text(`SCORE ${score}`, 20, 38, 26, '#fff', 'left');
+  text(`LEVEL ${level}  ·  BEST ${best}`, 20, 62, 14, '#9aa4d0', 'left', '500');
+  for (let i = 0; i < 3; i++) {                       // lives
+    g.save(); g.translate(W - 36 - i * 34, 30); g.scale(0.55, 0.55);
+    g.fillStyle = i < lives ? '#4de1ff' : '#243050';
+    g.beginPath(); g.moveTo(0, -26); g.lineTo(24, 18); g.lineTo(0, 10); g.lineTo(-24, 18); g.closePath(); g.fill(); g.restore();
+  }
+  // dash meter
+  const k = 1 - ship.dashCd / DASH_CD;
+  g.fillStyle = '#1b2240'; g.fillRect(W / 2 - 60, H - 22, 120, 6);
+  g.fillStyle = k >= 1 ? '#4dffb8' : '#4d6bff'; g.fillRect(W / 2 - 60, H - 22, 120 * k, 6);
+  text('DASH · tap the pad / Shift', W / 2, H - 30, 11, '#7f89b8', 'center', '500');
+
+  const usingPhone = phoneConnected && performance.now() - lastAimAt < 1500;
+  const status = !wsOpen ? '○ server offline' : usingPhone ? '● phone aiming' : phoneConnected ? '● phone connected - point at the screen' : '○ no phone - mouse / keyboard mode';
+  text(status, W / 2, 26, 13, usingPhone ? '#4dffb8' : '#ffb347', 'center', '600');
+}
+
+function drawOverlay() {
+  if (mode === 'play') return;
+  g.fillStyle = 'rgba(5,6,15,0.55)'; g.fillRect(0, 0, W, H);
+  if (mode === 'ready') {
+    text('AIMLINK ARCADE', W / 2, H * 0.34, Math.min(64, W / 10), '#4de1ff');
+    text('Aim with your phone  ·  FIRE to shoot  ·  touchpad to fly', W / 2, H * 0.34 + 44, 20, '#cfd6ff', 'center', '500');
+    text('Shoot the incoming rocks. Don’t let them hit your ship.', W / 2, H * 0.34 + 74, 16, '#9aa4d0', 'center', '500');
+    if (Math.floor(performance.now() / 500) % 2) text('PRESS FIRE TO START', W / 2, H * 0.34 + 140, 28, '#4dffb8');
+  } else {
+    text('GAME OVER', W / 2, H * 0.36, Math.min(64, W / 10), '#ff4d6d');
+    text(`Score ${score}   ·   Best ${best}`, W / 2, H * 0.36 + 46, 24, '#fff');
+    if (overT > 1 && Math.floor(performance.now() / 500) % 2) text('PRESS FIRE TO PLAY AGAIN', W / 2, H * 0.36 + 100, 24, '#4dffb8');
+  }
+}
+
+function draw() {
+  g.save();
+  if (shake > 0) g.translate(rnd(-1, 1) * shake * 12, rnd(-1, 1) * shake * 12);
+  drawBackground();
+  for (const e of enemies) drawLane(e);
+  enemies.sort((a, b) => b.z - a.z);
+  for (const e of enemies) drawEnemy(e);
+  for (const s of shots) {                            // tracer
+    g.strokeStyle = s.hit ? `rgba(255,120,150,${s.t / 0.12})` : `rgba(120,255,210,${s.t / 0.12})`;
+    g.lineWidth = 3; g.beginPath(); g.moveTo(s.x0, s.y0); g.lineTo(s.x1, s.y1); g.stroke();
+    if (!s.hit) { g.beginPath(); g.arc(s.x1, s.y1, 10 * (1 - s.t / 0.12) + 4, 0, 6.283); g.stroke(); }
+  }
+  drawShip();
+  for (const p of parts) { g.fillStyle = `hsla(${p.hue},100%,65%,${Math.max(0, p.life / p.max)})`; g.fillRect(p.x - 2, p.y - 2, 4, 4); }
+  if (flash > 0) { g.fillStyle = `rgba(255,255,255,${flash * 2})`; g.fillRect(0, 0, W, H); }
+  g.restore();
+  drawHUD();
+  drawOverlay();
+  drawReticle();
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  update(dt); draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// ---------------------------------------------------------------- phone link (/ws/game)
+function setAim(fx, fy) { aim.x = fx * W; aim.y = fy * H; }
+
+function onMsg(m) {
+  switch (m.k) {
+    case 'hello': phoneConnected = !!m.phone; break;
+    case 'phone': phoneConnected = !!m.connected; if (!m.connected) { padX = padY = 0; firing = false; } break;
+    case 'aim': lastAimAt = performance.now(); setAim(m.x, m.y); break;
+    case 'fire': setFire(!!m.down); break;
+    case 'pad':
+      lastPadAt = performance.now();
+      if (m.e === 'move') { padX = m.x; padY = m.y; }
+      else if (m.e === 'down' || m.e === 'up') { padX = padY = 0; }
+      else if (m.e === 'tap') dash();
+      break;
+  }
+}
+
+function connect() {
+  let ws;
+  try { ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/game`); }
+  catch { setTimeout(connect, 1500); return; }
+  ws.onopen = () => { wsOpen = true; };
+  ws.onmessage = ev => { try { onMsg(JSON.parse(ev.data)); } catch { /* ignore */ } };
+  ws.onclose = () => { wsOpen = false; phoneConnected = false; padX = padY = 0; setTimeout(connect, 1000); };
+  ws.onerror = () => { try { ws.close(); } catch { /* noop */ } };
+}
+connect();
+
+// ---------------------------------------------------------------- local fallback (no phone)
+const usingPhoneAim = () => phoneConnected && performance.now() - lastAimAt < 1500;
+addEventListener('pointermove', e => { if (!usingPhoneAim()) { aim.x = e.clientX; aim.y = e.clientY; } });
+addEventListener('pointerdown', e => { if (!phoneConnected) { aim.x = e.clientX; aim.y = e.clientY; setFire(true); } });
+addEventListener('pointerup', () => { if (!phoneConnected) setFire(false); });
+addEventListener('keydown', e => {
+  if (e.key.startsWith('Arrow') || e.key === ' ') e.preventDefault();
+  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  if (k === ' ') { if (!e.repeat) setFire(true); return; }
+  if (k === 'Shift') { dash(); return; }
+  keys[k] = true;
+});
+addEventListener('keyup', e => {
+  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  if (k === ' ') { setFire(false); return; }
+  keys[k] = false;
+});
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+</script>
+</body>
+</html>

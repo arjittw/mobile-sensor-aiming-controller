@@ -865,6 +865,7 @@ class MouseDriver(threading.Thread):
         self._origin = (0, 0)
         self._pg = None
         self._down = False
+        self._keys_down: set[str] = set()  # arrow keys currently held (touchpad -> keys)
         self._io_lock = threading.Lock()
         try:
             import pyautogui
@@ -885,6 +886,7 @@ class MouseDriver(threading.Thread):
         self._enabled = bool(value)
         if not self._enabled:
             self.release()
+            self.release_keys()
 
     def set_geometry(self, px_w: int, px_h: int, origin: tuple[int, int] = (0, 0)) -> None:
         """Size of the target display and where its top-left corner sits in the OS desktop."""
@@ -907,6 +909,36 @@ class MouseDriver(threading.Thread):
                     self._down = True
                 except Exception:
                     pass
+
+    def set_keys(self, left: bool, right: bool, up: bool, down: bool) -> None:
+        """Hold exactly these arrow keys (touchpad in mouse mode). Only acts while mouse control is on."""
+        if not (self._enabled and self._pg):
+            self.release_keys()
+            return
+        want = {n for n, on in (("left", left), ("right", right), ("up", up), ("down", down)) if on}
+        with self._io_lock:
+            for n in self._keys_down - want:
+                try:
+                    self._pg.keyUp(n, _pause=False)
+                except Exception:
+                    pass
+            for n in want - self._keys_down:
+                try:
+                    self._pg.keyDown(n, _pause=False)
+                except Exception:
+                    pass
+            self._keys_down = want
+
+    def release_keys(self) -> None:
+        """Let go of every arrow key we are holding (safe to call at any time)."""
+        with self._io_lock:
+            for n in self._keys_down:
+                if self._pg:
+                    try:
+                        self._pg.keyUp(n, _pause=False)
+                    except Exception:
+                        pass
+            self._keys_down = set()
 
     def release(self) -> None:
         """Let go of the button if it is held (safe to call at any time)."""

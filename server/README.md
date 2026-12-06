@@ -106,6 +106,29 @@ python main.py --no-gui                                # headless
 Intrinsics belong to a resolution: they are rescaled automatically for the same aspect ratio, ignored for another one (re-calibrate then).
 Code: `server/calibration.py` (all thresholds in `Tuning`), API `GET /api/calibration/status`, `POST .../start|finish|cancel`, UI `src/components/CalibrationScreen.tsx`.
 
+## `/game` - 2D arcade shooter + touchpad
+
+The phone still controls the mouse exactly as before. If you *also* open **`https://<pc-ip>:8443/game`** (served by the same
+Python process, no build step - `server/game/index.html`) the page connects to `/ws/game` and gets the aim, FIRE and touchpad
+events too.
+
+* **Aim** - reticle follows where the phone points (same aim as the mouse), **FIRE** shoots whatever is under it.
+* **Move** - the spaceship flies around the whole screen with the phone's **touchpad** (below the FIRE button). Rocks fly out of the
+  vanishing point (`scale = F / (F + z)`) and land in a lane; if one reaches you while you are in it, you lose a life. **Tap** the pad = dash (brief invulnerability).
+* Without a phone the game falls back to mouse (aim/click), arrows/WASD (move), Space (fire), Shift (dash).
+
+**Touchpad** (phone, `src/components/TouchPad.tsx`): floating thumbstick. Tap, drag, and stick vector are all sent on `/ws/sensors`:
+`{"k":"pad","e":"down|move|up|tap","x":-1..1,"y":-1..1,"dx":px,"dy":px}`.
+
+| `/game` open? | touchpad does |
+|---|---|
+| no (mouse mode) | holds the **arrow keys** (stick past 35 % = key down; works while mouse control is on, `m`) |
+| yes | steers the spaceship; arrow keys are *not* pressed |
+
+The server releases held arrow keys on pad-up, phone disconnect, mouse-off, or if the phone goes silent for 0.8 s.
+Game protocol (server -> game, `/ws/game`): `hello`, `phone`, `aim {x,y,on}` (fractions of the screen), `fire {down}`, `pad {...}`. See `server/game_hub.py`.
+Test without hardware: `python tests/game_sim.py`.
+
 ## Protocol
 
 **`/ws/sensors`** (text JSON, phone → PC). `t` = phone epoch ms (float).
