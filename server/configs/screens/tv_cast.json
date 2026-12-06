@@ -1,0 +1,10 @@
+{
+  "name": "TV 55\" 1080p",
+  "width_m": 1.218,
+  "height_m": 0.685,
+  "resolution_px": [1920, 1080],
+  "origin_px": [0, 0],
+  "bottom_height_m": 1.16,
+  "default_phone_pos_m": [0.0, -3.0, -0.2],
+  "notes": "Size = 24\" 16:9 lit area (calculated). MEASURE bottom_height_m: floor -> bottom edge of the PICTURE (desk height + gap under the picture). The centre height is computed automatically. If it is a 2nd display, set origin_px to its top-left corner in the desktop, e.g. [3840, 0]."
+}

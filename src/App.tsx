@@ -425,7 +425,7 @@ export default function App() {
               onPointerUp={() => fire(false)}
               onPointerCancel={() => fire(false)}
               onContextMenu={(e) => e.preventDefault()}
-              className={`col-span-2 touch-none select-none rounded-3xl py-10 text-2xl font-black tracking-widest transition ${
+              className={`col-span-2 touch-none select-none rounded-3xl py-20 text-2xl font-black tracking-widest transition ${
                 firing ? "scale-[0.98] bg-rose-400 text-rose-950" : "bg-rose-600 text-white shadow-lg shadow-rose-600/30"
               }`}
             >
