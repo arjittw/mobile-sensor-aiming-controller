@@ -389,10 +389,10 @@ class MouseDriverTests(unittest.TestCase):
                 self.log = []
 
             def mouseDown(self, **kw):
-                self.log.append("down")
+                self.log.append("down" if kw.get("button", "left") == "left" else ("down", kw["button"]))
 
             def mouseUp(self, **kw):
-                self.log.append("up")
+                self.log.append("up" if kw.get("button", "left") == "left" else ("up", kw["button"]))
 
             def moveTo(self, x, y, **kw):
                 self.log.append(("move", x, y))
@@ -411,6 +411,49 @@ class MouseDriverTests(unittest.TestCase):
         self.assertEqual(fake.log.count("up"), 1)
         m.button(True)  # ignored while disabled
         self.assertEqual(fake.log.count("down"), 1)
+
+    def test_touchpad_mouse_actions(self):
+        from pipeline import MouseDriver
+
+        class FakePG:
+            def __init__(self):
+                self.log = []
+
+            def mouseDown(self, **kw):
+                self.log.append(("down", kw.get("button", "left")))
+
+            def mouseUp(self, **kw):
+                self.log.append(("up", kw.get("button", "left")))
+
+            def scroll(self, clicks, **kw):
+                self.log.append(("scroll", clicks))
+
+            def write(self, text, **kw):
+                self.log.append(("write", text))
+
+            def press(self, key, **kw):
+                self.log.append(("press", key, kw.get("presses", 1)))
+
+        m = MouseDriver(1920, 1080, enabled=True)
+        m._pg = fake = FakePG()
+        m.button(True, "right")
+        m.button(False, "right")
+        m.scroll(-24)
+        m.type_text("hello")
+        m.press_backspace(2)
+        m.enabled = False
+        m.button(True, "right")
+        m.scroll(24)
+        m.type_text("ignored")
+        m.press_backspace(1)
+
+        self.assertIn(("down", "right"), fake.log)
+        self.assertIn(("up", "right"), fake.log)
+        self.assertEqual(sum(entry[1] for entry in fake.log if entry[0] == "scroll"), 100)
+        self.assertIn(("write", "hello"), fake.log)
+        self.assertIn(("press", "backspace", 2), fake.log)
+        self.assertEqual(fake.log.count(("down", "right")), 1)
+        self.assertEqual(fake.log.count(("write", "ignored")), 0)
 
 
 if __name__ == "__main__":

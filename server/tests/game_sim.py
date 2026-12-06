@@ -25,11 +25,20 @@ class FakeMouse:
         self.log = []
         self.enabled = False
 
-    def button(self, down):
-        self.log.append(("btn", down))
+    def button(self, down, button="left"):
+        self.log.append(("btn", down) if button == "left" else ("btn", button, down))
 
     def release(self):
         self.log.append(("release",))
+
+    def scroll(self, dy):
+        self.log.append(("scroll", dy))
+
+    def type_text(self, text):
+        self.log.append(("type", text))
+
+    def press_backspace(self, count):
+        self.log.append(("backspace", count))
 
     def set_keys(self, left, right, up, down):
         self.log.append(("keys", left, right, up, down))
@@ -77,6 +86,15 @@ async def main():
         await phone.send_json({"k": "mouse", "enabled": True})
         mouse_status = await recv_until(phone, "mouse")
         assert mouse.enabled is True and mouse_status["enabled"] is True
+        await phone.send_json({"k": "mouse_input", "action": "button", "button": "right", "down": True})
+        await phone.send_json({"k": "mouse_input", "action": "button", "button": "right", "down": False})
+        await phone.send_json({"k": "mouse_input", "action": "scroll", "dy": -24})
+        await phone.send_json({"k": "mouse_input", "action": "type", "text": "hello"})
+        await phone.send_json({"k": "mouse_input", "action": "backspace", "count": 2})
+        await asyncio.sleep(0.05)
+        assert ("btn", "right", True) in mouse.log and ("btn", "right", False) in mouse.log
+        assert ("scroll", -24.0) in mouse.log
+        assert ("type", "hello") in mouse.log and ("backspace", 2) in mouse.log
         await phone.send_json({"k": "mouse", "enabled": False})
         mouse_status = await recv_until(phone, "mouse")
         assert mouse.enabled is False and mouse_status["enabled"] is False

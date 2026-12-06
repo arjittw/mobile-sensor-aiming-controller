@@ -25,6 +25,7 @@ The phone points along its own +Y axis (the TOP EDGE, like a remote / laser poin
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -864,8 +865,10 @@ class MouseDriver(threading.Thread):
         self._size = (px_w, px_h)
         self._origin = (0, 0)
         self._pg = None
-        self._down = False
+        self._buttons_down: set[str] = set()
         self._keys_down: set[str] = set()  # arrow keys currently held (touchpad -> keys)
+        self._scroll_remainder = 0.0
+        self._scroll_px_per_click = 0.24  # 100x faster than the original 24 px per click
         self._io_lock = threading.Lock()
         try:
             import pyautogui
@@ -887,6 +890,8 @@ class MouseDriver(threading.Thread):
         if not self._enabled:
             self.release()
             self.release_keys()
+            with self._io_lock:
+                self._scroll_remainder = 0.0
 
     def set_geometry(self, px_w: int, px_h: int, origin: tuple[int, int] = (0, 0)) -> None:
         """Size of the target display and where its top-left corner sits in the OS desktop."""
@@ -896,19 +901,73 @@ class MouseDriver(threading.Thread):
     def set_target(self, x: float, y: float) -> None:
         self._target = (x, y)
 
-    def button(self, down: bool) -> None:
+    def button(self, down: bool, button: str = "left") -> None:
+        if button not in ("left", "right"):
+            raise ValueError(f"Unsupported mouse button: {button}")
         if not down:
-            self.release()
+            with self._io_lock:
+                if button in self._buttons_down:
+                    try:
+                        if self._pg:
+                            if button == "left":
+                                self._pg.mouseUp(_pause=False)
+                            else:
+                                self._pg.mouseUp(button=button, _pause=False)
+                    except Exception:
+                        pass
+                    self._buttons_down.discard(button)
             return
         if not (self._enabled and self._pg):
             return
         with self._io_lock:
-            if not self._down:
+            if not (self._enabled and self._pg):
+                return
+            if button not in self._buttons_down:
                 try:
-                    self._pg.mouseDown(_pause=False)
-                    self._down = True
+                    if button == "left":
+                        self._pg.mouseDown(_pause=False)
+                    else:
+                        self._pg.mouseDown(button=button, _pause=False)
+                    self._buttons_down.add(button)
                 except Exception:
                     pass
+
+    def scroll(self, dy: float) -> None:
+        if not math.isfinite(dy) or not (self._enabled and self._pg):
+            return
+        with self._io_lock:
+            if not (self._enabled and self._pg):
+                return
+            self._scroll_remainder -= dy / self._scroll_px_per_click
+            clicks = math.trunc(self._scroll_remainder)
+            if clicks:
+                self._scroll_remainder -= clicks
+                try:
+                    self._pg.scroll(clicks, _pause=False)
+                except Exception:
+                    pass
+
+    def type_text(self, text: str) -> None:
+        if not text or not (self._enabled and self._pg):
+            return
+        with self._io_lock:
+            if not (self._enabled and self._pg):
+                return
+            try:
+                self._pg.write(text, interval=0, _pause=False)
+            except Exception as e:
+                print(f"[mouse] text entry failed: {e}")
+
+    def press_backspace(self, count: int) -> None:
+        if count <= 0 or not (self._enabled and self._pg):
+            return
+        with self._io_lock:
+            if not (self._enabled and self._pg):
+                return
+            try:
+                self._pg.press("backspace", presses=count, interval=0, _pause=False)
+            except Exception as e:
+                print(f"[mouse] text editing failed: {e}")
 
     def set_keys(self, left: bool, right: bool, up: bool, down: bool) -> None:
         """Hold exactly these arrow keys (touchpad in mouse mode). Only acts while mouse control is on."""
@@ -941,14 +1000,18 @@ class MouseDriver(threading.Thread):
             self._keys_down = set()
 
     def release(self) -> None:
-        """Let go of the button if it is held (safe to call at any time)."""
+        """Let go of every mouse button that is held (safe to call at any time)."""
         with self._io_lock:
-            if self._down and self._pg:
+            for button in self._buttons_down:
                 try:
-                    self._pg.mouseUp(_pause=False)
+                    if self._pg:
+                        if button == "left":
+                            self._pg.mouseUp(_pause=False)
+                        else:
+                            self._pg.mouseUp(button=button, _pause=False)
                 except Exception:
                     pass
-            self._down = False
+            self._buttons_down.clear()
 
     def run(self) -> None:
         last = None

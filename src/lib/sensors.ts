@@ -2,6 +2,12 @@ import { nowEpochMs, toEpochMs } from "./clock";
 
 export type SensorSource = "abs" | "rel" | "dev";
 
+export type MouseInput =
+  | { action: "button"; button: "left" | "right"; down: boolean }
+  | { action: "scroll"; dy: number }
+  | { action: "type"; text: string }
+  | { action: "backspace"; count: number };
+
 export interface SensorOptions {
   source: SensorSource;
   hz: number;
@@ -116,6 +122,10 @@ export class SensorStreamer {
 
   setMouseEnabled(enabled: boolean) {
     this.send({ k: "mouse", enabled });
+  }
+
+  mouseInput(input: MouseInput) {
+    this.send({ k: "mouse_input", ...input }, input.action !== "scroll");
   }
 
   // ---------------------------------------------------------------- socket

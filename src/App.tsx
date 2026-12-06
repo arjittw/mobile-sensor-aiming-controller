@@ -462,7 +462,12 @@ export default function App() {
             >
               FIRE
             </button>
-            <TouchPad onPad={(m) => sensors.current.pad(m)} game={gameOpen} />
+            <TouchPad
+              onPad={(m) => sensors.current.pad(m)}
+              onMouseInput={(m) => sensors.current.mouseInput(m)}
+              game={gameOpen}
+              mouseMode={mouseEnabled}
+            />
             <button onClick={stop} className="col-span-2 rounded-2xl py-3 text-sm text-zinc-400 ring-1 ring-zinc-800 active:bg-zinc-900">
               Stop &amp; disconnect
             </button>

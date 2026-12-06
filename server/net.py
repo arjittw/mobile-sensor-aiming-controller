@@ -75,6 +75,25 @@ def build_app(state: SharedState, dist_dir: Path) -> web.Application:
                     await ws.send_str(json.dumps({"k": "pong", "t": d["t"], "s": recv_ms}))
                 elif k == "mouse":
                     await hub.set_mouse_enabled(bool(d.get("enabled")))
+                elif k == "mouse_input":
+                    mouse = state.engine.mouse if state.engine is not None else None
+                    if mouse is None:
+                        continue
+                    action = d.get("action")
+                    if action == "button" and d.get("button") in ("left", "right"):
+                        mouse.button(bool(d.get("down")), button=d["button"])
+                    elif action == "scroll":
+                        try:
+                            mouse.scroll(float(d.get("dy", 0)))
+                        except (TypeError, ValueError):
+                            continue
+                    elif action == "type" and isinstance(d.get("text"), str):
+                        mouse.type_text(d["text"])
+                    elif action == "backspace":
+                        try:
+                            mouse.press_backspace(int(d.get("count", 0)))
+                        except (TypeError, ValueError):
+                            continue
                 elif k == "btn":
                     name, down = d.get("name"), bool(d.get("down"))
                     state.last_button[name] = down

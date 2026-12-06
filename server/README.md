@@ -74,6 +74,7 @@ still work as one-off overrides of the selected screen.
 | `q` / Esc | quit |
 
 The phone's **FIRE** button sends mouse down/up (when mouse control is on).
+When mouse control is on, the phone touchpad switches to zones: left edge = right-click, centre = left-click, right edge drag = scroll, and the bottom 20% is a text field that sends typed text to the currently focused PC app. Tap the text field to open the phone keyboard. Turn mouse control off to restore the usual stick/game routing.
 
 ### Useful options
 ```
