@@ -93,12 +93,18 @@ export default function App() {
   const [aim, setAim] = useState({ heading: 0, elev: 0 });
   const [firing, setFiring] = useState(false);
   const [gameOpen, setGameOpen] = useState(false); // is /game open on the PC? (touchpad then steers the spaceship)
+  const [mouseAvailable, setMouseAvailable] = useState(false);
+  const [mouseEnabled, setMouseEnabled] = useState(false);
 
   const secure = typeof window !== "undefined" && window.isSecureContext;
   useEffect(() => {
     const sc = sensors.current;
     sc.onServerMsg = (m) => {
       if (m.k === "mode") setGameOpen(!!m.game);
+      if (m.k === "mouse") {
+        setMouseAvailable(!!m.available);
+        setMouseEnabled(!!m.enabled);
+      }
     };
     return () => {
       sc.onServerMsg = null;
@@ -428,6 +434,19 @@ export default function App() {
               className="rounded-2xl bg-zinc-800 py-4 text-sm font-semibold ring-1 ring-zinc-700 active:bg-zinc-700 disabled:opacity-40"
             >
               {showPreview ? "Hide preview" : "Show preview"}
+            </button>
+            <button
+              type="button"
+              onClick={() => sensors.current.setMouseEnabled(!mouseEnabled)}
+              disabled={!mouseAvailable || sStats.state !== "open"}
+              aria-pressed={mouseEnabled}
+              className={`col-span-2 justify-self-center rounded-xl px-5 py-2 text-xs font-semibold ring-1 transition disabled:opacity-40 ${
+                mouseEnabled
+                  ? "bg-emerald-500 text-emerald-950 ring-emerald-500 active:bg-emerald-400"
+                  : "bg-zinc-800 text-zinc-300 ring-zinc-700 active:bg-zinc-700"
+              }`}
+            >
+              Mouse {mouseEnabled ? "ON" : "OFF"}
             </button>
             <button
               onPointerDown={(e) => {

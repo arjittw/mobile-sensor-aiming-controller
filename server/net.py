@@ -73,6 +73,8 @@ def build_app(state: SharedState, dist_dir: Path) -> web.Application:
                     state.sensors.add_motion(d)
                 elif k == "ping":
                     await ws.send_str(json.dumps({"k": "pong", "t": d["t"], "s": recv_ms}))
+                elif k == "mouse":
+                    await hub.set_mouse_enabled(bool(d.get("enabled")))
                 elif k == "btn":
                     name, down = d.get("name"), bool(d.get("down"))
                     state.last_button[name] = down

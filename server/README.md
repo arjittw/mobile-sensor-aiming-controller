@@ -70,7 +70,7 @@ still work as one-off overrides of the selected screen.
 |-----|--------|
 | `c` | optional re-centre – hold the phone pointing at the exact centre of the screen first (or tap **Re-centre** on the phone). With the marker locked this only trims how you hold the phone; it re-sets the heading only if that is clearly wrong (> 30°) or the marker was never seen |
 | `x` | clear that trim |
-| `m` | toggle real mouse control (off by default; or start with `--mouse`) |
+| `m` | toggle real mouse control (off by default; or start with `--mouse`; can also be toggled with the phone's **Mouse ON/OFF** button while streaming) |
 | `q` / Esc | quit |
 
 The phone's **FIRE** button sends mouse down/up (when mouse control is on).

@@ -47,6 +47,16 @@ class GameHub:
         eng = self.state.engine
         return eng.mouse if eng is not None else None
 
+    def mouse_status(self) -> dict:
+        mouse = self._mouse()
+        return {"k": "mouse", "available": mouse is not None, "enabled": bool(mouse and mouse.enabled)}
+
+    async def set_mouse_enabled(self, enabled: bool) -> None:
+        mouse = self._mouse()
+        if mouse is not None:
+            mouse.enabled = enabled
+        await self.to_phones(self.mouse_status())
+
     async def _send(self, ws: web.WebSocketResponse, text: str) -> None:
         try:
             await ws.send_str(text)
@@ -69,6 +79,7 @@ class GameHub:
     async def phone_joined(self, ws: web.WebSocketResponse) -> None:
         self.phones.add(ws)
         await self._send(ws, json.dumps({"k": "mode", "game": self.game_open}))
+        await self._send(ws, json.dumps(self.mouse_status()))
         await self.to_games({"k": "phone", "connected": True})
 
     async def phone_left(self, ws: web.WebSocketResponse) -> None:

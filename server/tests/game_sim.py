@@ -23,6 +23,7 @@ from pipeline import SharedState  # noqa: E402
 class FakeMouse:
     def __init__(self):
         self.log = []
+        self.enabled = False
 
     def button(self, down):
         self.log.append(("btn", down))
@@ -70,6 +71,15 @@ async def main():
 
         phone = await s.ws_connect(base + "/ws/sensors")
         assert (await recv_until(phone, "mode"))["game"] is False
+        mouse_status = await recv_until(phone, "mouse")
+        assert mouse_status["available"] is True and mouse_status["enabled"] is False
+
+        await phone.send_json({"k": "mouse", "enabled": True})
+        mouse_status = await recv_until(phone, "mouse")
+        assert mouse.enabled is True and mouse_status["enabled"] is True
+        await phone.send_json({"k": "mouse", "enabled": False})
+        mouse_status = await recv_until(phone, "mouse")
+        assert mouse.enabled is False and mouse_status["enabled"] is False
 
         # ---- mouse mode: stick -> arrow keys
         await phone.send_json({"k": "pad", "e": "down", "x": 0, "y": 0, "dx": 0, "dy": 0})

@@ -114,6 +114,10 @@ export class SensorStreamer {
     this.send({ k: "pad", ...msg, t: nowEpochMs() }, msg.e !== "move");
   }
 
+  setMouseEnabled(enabled: boolean) {
+    this.send({ k: "mouse", enabled });
+  }
+
   // ---------------------------------------------------------------- socket
   private openSocket() {
     if (!this.wantOpen) return;
