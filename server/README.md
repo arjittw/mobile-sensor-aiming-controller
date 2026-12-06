@@ -37,6 +37,24 @@ The video window shows the measured lag (`recv - capture - clock offset`).
 
 ## Setup
 
+### Run with Docker Compose
+
+With Docker Desktop (or Docker Engine with the Compose plugin) installed, run this from the project root:
+
+```bash
+docker compose up --build
+```
+
+Open `https://<computer-LAN-IP>:8443` on the phone while it is on the same Wi-Fi, then accept the self-signed
+certificate warning. The server may print a Docker-internal IP; use the computer's LAN IP instead. The container
+keeps certificates, setup choices and camera calibrations in `server/certs/`, `server/configs/` and
+`server/calibration/` on the host. Stop it with `Ctrl+C` (or `docker compose down`).
+
+The container runs headless: it serves the phone app and processes camera/video, but cannot show OpenCV windows
+or move the host computer's mouse. For mouse control and the live desktop windows, use the local Python setup below.
+
+### Run locally
+
 ```bash
 # 1. build the phone web app (project root)
 npm install

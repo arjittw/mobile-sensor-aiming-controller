@@ -1,0 +1,11 @@
+services:
+  aimlink:
+    build: .
+    init: true
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+    volumes:
+      - ./server/certs:/app/server/certs
+      - ./server/configs:/app/server/configs
+      - ./server/calibration:/app/server/calibration
